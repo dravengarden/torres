@@ -1,0 +1,21 @@
+# Targum guidance
+
+A Markdown translation service in TypeScript, run by Node without a build step. Read the
+[README](README.md) and the [design](docs/design.md) first. Run `nix develop -c just
+verify` before a commit.
+
+- Never log, print or commit document text, translations or API keys. Provider errors
+  carry a code, never the provider's text.
+- `segment`, `translationKey` and `rejection` decide what stored text means. When a
+  change makes stored translations wrong, raise `COMPATIBILITY_REVISION`. When it only
+  changes how units are cut, raise `SEGMENTER_VERSION`.
+- The prompt prefix must stay the same for every request of a profile. Put data that
+  varies in `requestInput`.
+- Every request to a provider goes through `Store.startAttempt`. An attempt whose result
+  is unknown counts in full and is never repeated after a restart.
+- `client.ts`, `viewport.ts` and `sse.ts` must run in a browser: no `node:` imports, and
+  only type imports from the service.
+- Credentials and access control need the maintainer's approval before anyone implements
+  them.
+- This repository is public. Keep private repository names, hosts, paths and document
+  text out of code, tests and commits.

@@ -1,0 +1,32 @@
+{
+  "name": "targum",
+  "version": "0.1.0",
+  "description": "Streaming, incremental Markdown translation with a translation memory",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dravengarden/targum.git"
+  },
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    "./client": "./src/client.ts",
+    "./viewport": "./src/viewport.ts",
+    "./service": "./src/service.ts",
+    "./http": "./src/http.ts",
+    "./store": "./src/store.ts",
+    "./openai": "./src/openai.ts",
+    "./provider": "./src/provider.ts",
+    "./segment": "./src/segment.ts"
+  },
+  "dependencies": {
+    "@lezer/common": "^1.2.0",
+    "@lezer/markdown": "^1.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5"
+  }
+}

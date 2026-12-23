@@ -1,0 +1,361 @@
+import { DatabaseSync, type StatementSync } from "node:sqlite";
+import type { Usage } from "./provider.ts";
+
+const DAY = 86_400_000;
+
+export interface StoredTranslation {
+  key: string;
+  source: string;
+  translation: string;
+}
+
+export interface Provenance {
+  provider: string;
+  model: string;
+  effort: string;
+  promptVersion: number;
+}
+
+export interface DocumentIdentity {
+  owner: string;
+  library: string;
+  path: string;
+  targetLang: string;
+}
+
+export interface VersionInput {
+  /** A line of revisions, such as one worktree. */
+  lineage: string;
+  /** Sortable within the lineage; an older one never becomes its head. */
+  revision: number;
+  digest: string;
+  units: readonly { key: string; kind: string; source: string }[];
+}
+
+export interface BaseVersion {
+  /** Whether the reader may see its text: it is an earlier revision of the same
+   * lineage, not merely a similar document. */
+  trusted: boolean;
+  units: { key: string; kind: string; source: string }[];
+}
+
+export interface Limits {
+  dailyUsd: number;
+  monthlyUsd: number;
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS translations (
+  key TEXT PRIMARY KEY,
+  owner TEXT NOT NULL,
+  source TEXT NOT NULL,
+  translation TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  effort TEXT NOT NULL,
+  prompt_version INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  used_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS translations_used ON translations (used_at);
+CREATE TABLE IF NOT EXISTS documents (
+  id INTEGER PRIMARY KEY,
+  owner TEXT NOT NULL,
+  library TEXT NOT NULL,
+  path TEXT NOT NULL,
+  target_lang TEXT NOT NULL,
+  opened_at INTEGER NOT NULL,
+  UNIQUE (owner, library, path, target_lang)
+) STRICT;
+CREATE TABLE IF NOT EXISTS versions (
+  id INTEGER PRIMARY KEY,
+  document_id INTEGER NOT NULL REFERENCES documents (id) ON DELETE CASCADE,
+  lineage TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  digest TEXT NOT NULL,
+  seen_at INTEGER NOT NULL,
+  UNIQUE (document_id, lineage, digest)
+) STRICT;
+CREATE TABLE IF NOT EXISTS version_units (
+  version_id INTEGER NOT NULL REFERENCES versions (id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  key TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  source TEXT NOT NULL,
+  PRIMARY KEY (version_id, position)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS version_units_key ON version_units (key);
+CREATE TABLE IF NOT EXISTS attempts (
+  id INTEGER PRIMARY KEY,
+  owner TEXT NOT NULL,
+  account TEXT NOT NULL,
+  model TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('running', 'settled', 'unknown', 'not_started')),
+  units INTEGER NOT NULL,
+  reserved_usd REAL NOT NULL,
+  usd REAL,
+  input INTEGER,
+  cached_input INTEGER,
+  output INTEGER,
+  reasoning INTEGER,
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS attempts_account ON attempts (account, started_at);
+`;
+
+const startOfMonth = (now: number) => {
+  const date = new Date(now);
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
+};
+
+export class Store {
+  private readonly db: DatabaseSync;
+  private readonly statements = new Map<string, StatementSync>();
+  private readonly now: () => number;
+
+  constructor(path: string, now: () => number = Date.now) {
+    this.now = now;
+    this.db = new DatabaseSync(path, { timeout: 5_000 });
+    this.db.exec(
+      "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+    );
+    this.db.exec(SCHEMA);
+    // The process that ran these is gone. Their cost is not known, so the
+    // reservation keeps counting, and nothing repeats them by itself.
+    this.sql("UPDATE attempts SET state = 'unknown', finished_at = ? WHERE state = 'running'").run(
+      this.now(),
+    );
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  private sql(text: string): StatementSync {
+    let statement = this.statements.get(text);
+    if (!statement) this.statements.set(text, (statement = this.db.prepare(text)));
+    return statement;
+  }
+
+  private transaction<T>(work: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = work();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  translations(keys: Iterable<string>): Map<string, string> {
+    const now = this.now();
+    const found = new Map<string, string>();
+    const read = this.sql("SELECT translation, used_at FROM translations WHERE key = ?");
+    // One write a day per entry is precise enough for eviction.
+    const touch = this.sql("UPDATE translations SET used_at = ? WHERE key = ?");
+    this.transaction(() => {
+      for (const key of new Set(keys)) {
+        const row = read.get(key);
+        if (!row) continue;
+        found.set(key, String(row.translation));
+        if (now - Number(row.used_at) > DAY) touch.run(now, key);
+      }
+    });
+    return found;
+  }
+
+  saveTranslation(owner: string, entry: StoredTranslation, from: Provenance) {
+    const now = this.now();
+    this.sql(
+      `INSERT INTO translations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (key) DO UPDATE SET translation = excluded.translation,
+         provider = excluded.provider, model = excluded.model, effort = excluded.effort,
+         prompt_version = excluded.prompt_version, created_at = excluded.created_at,
+         used_at = excluded.used_at`,
+    ).run(
+      entry.key,
+      owner,
+      entry.source,
+      entry.translation,
+      from.provider,
+      from.model,
+      from.effort,
+      from.promptVersion,
+      now,
+      now,
+    );
+  }
+
+  /** The best earlier version to translate against: the same lineage's newest
+   * other revision, else the version of the document that shares most units. */
+  baseFor(document: DocumentIdentity, version: VersionInput): BaseVersion | undefined {
+    const versions = this.sql(
+      `SELECT v.id, v.lineage FROM versions v JOIN documents d ON d.id = v.document_id
+       WHERE d.owner = ? AND d.library = ? AND d.path = ? AND d.target_lang = ?
+         AND NOT (v.lineage = ? AND v.revision > ?) AND v.digest <> ?
+       ORDER BY v.lineage = ? DESC, v.revision DESC, v.id DESC`,
+    ).all(
+      document.owner,
+      document.library,
+      document.path,
+      document.targetLang,
+      version.lineage,
+      version.revision,
+      version.digest,
+      version.lineage,
+    );
+    const units = (id: unknown) =>
+      this.sql("SELECT key, kind, source FROM version_units WHERE version_id = ? ORDER BY position")
+        .all(Number(id))
+        .map((row) => ({
+          key: String(row.key),
+          kind: String(row.kind),
+          source: String(row.source),
+        }));
+    const [first] = versions;
+    if (!first) return undefined;
+    if (first.lineage === version.lineage) return { trusted: true, units: units(first.id) };
+    const keys = new Set(version.units.map((unit) => unit.key));
+    let best: { shared: number; units: BaseVersion["units"] } | undefined;
+    for (const row of versions) {
+      const candidate = units(row.id);
+      const shared = candidate.filter((unit) => keys.has(unit.key)).length;
+      if (shared > (best?.shared ?? 0)) best = { shared, units: candidate };
+    }
+    return best && { trusted: false, units: best.units };
+  }
+
+  /** Remembers a version and keeps two per lineage. */
+  saveVersion(document: DocumentIdentity, version: VersionInput) {
+    const now = this.now();
+    this.transaction(() => {
+      const { id } = this.sql(
+        `INSERT INTO documents (owner, library, path, target_lang, opened_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT DO UPDATE SET opened_at = excluded.opened_at RETURNING id`,
+      ).get(document.owner, document.library, document.path, document.targetLang, now)!;
+      const documentId = Number(id);
+      const known = this.sql(
+        `UPDATE versions SET seen_at = ?, revision = max(revision, ?)
+         WHERE document_id = ? AND lineage = ? AND digest = ?`,
+      ).run(now, version.revision, documentId, version.lineage, version.digest);
+      if (!known.changes) {
+        const added = this.sql(
+          `INSERT INTO versions (document_id, lineage, revision, digest, seen_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        ).run(documentId, version.lineage, version.revision, version.digest, now);
+        const insert = this.sql("INSERT INTO version_units VALUES (?, ?, ?, ?, ?)");
+        version.units.forEach((unit, position) =>
+          insert.run(added.lastInsertRowid, position, unit.key, unit.kind, unit.source),
+        );
+      }
+      this.sql(
+        `DELETE FROM versions WHERE document_id = ?1 AND lineage = ?2 AND id NOT IN (
+           SELECT id FROM versions WHERE document_id = ?1 AND lineage = ?2
+           ORDER BY revision DESC, id DESC LIMIT 2)`,
+      ).run(documentId, version.lineage);
+    });
+  }
+
+  /** What an account has spent or may still have to pay. */
+  spent(account: string): { dayUsd: number; monthUsd: number } {
+    const now = this.now();
+    const since = (start: number) =>
+      Number(
+        this.sql(
+          `SELECT coalesce(sum(coalesce(usd, reserved_usd)), 0) AS usd FROM attempts
+           WHERE account = ? AND started_at >= ? AND state <> 'not_started'`,
+        ).get(account, start)!.usd,
+      );
+    return { dayUsd: since(now - (now % DAY)), monthUsd: since(startOfMonth(now)) };
+  }
+
+  /** Reserves the worst case before the call, or returns null at a limit. */
+  startAttempt(
+    attempt: {
+      owner: string;
+      account: string;
+      model: string;
+      units: number;
+      reservedUsd: number;
+    },
+    limits: Limits,
+  ): number | null {
+    return this.transaction(() => {
+      const { dayUsd, monthUsd } = this.spent(attempt.account);
+      if (
+        dayUsd + attempt.reservedUsd > limits.dailyUsd ||
+        monthUsd + attempt.reservedUsd > limits.monthlyUsd
+      )
+        return null;
+      const added = this.sql(
+        `INSERT INTO attempts (owner, account, model, state, units, reserved_usd, started_at)
+         VALUES (?, ?, ?, 'running', ?, ?, ?)`,
+      ).run(
+        attempt.owner,
+        attempt.account,
+        attempt.model,
+        attempt.units,
+        attempt.reservedUsd,
+        this.now(),
+      );
+      return Number(added.lastInsertRowid);
+    });
+  }
+
+  settleAttempt(id: number, usage: Usage, usd: number) {
+    this.sql(
+      `UPDATE attempts SET state = 'settled', usd = ?, input = ?, cached_input = ?, output = ?,
+         reasoning = ?, finished_at = ? WHERE id = ?`,
+    ).run(usd, usage.input, usage.cachedInput, usage.output, usage.reasoning, this.now(), id);
+  }
+
+  /** Ends an attempt without reported usage. It counts in full, unless the
+   * provider certainly did no work. */
+  abandonAttempt(id: number, started: boolean) {
+    this.sql("UPDATE attempts SET state = ?, finished_at = ? WHERE id = ?").run(
+      started ? "unknown" : "not_started",
+      this.now(),
+      id,
+    );
+  }
+
+  sizeBytes(): number {
+    const pragma = (name: string) => Number(Object.values(this.sql(`PRAGMA ${name}`).get()!)[0]);
+    return (pragma("page_count") - pragma("freelist_count")) * pragma("page_size");
+  }
+
+  /** Forgets what nobody has used for long, then, above 90% of the cap, the
+   * least recently used until 80%. `busy` documents (`library\0path`) stay.
+   * Returns whether the cap holds. */
+  collect(capBytes: number, busy: ReadonlySet<string> = new Set()): boolean {
+    const now = this.now();
+    this.transaction(() => {
+      this.sql("DELETE FROM versions WHERE seen_at < ?").run(now - 90 * DAY);
+      this.sql("DELETE FROM documents WHERE opened_at < ?").run(now - 180 * DAY);
+    });
+    const unreferenced = this.sql(
+      `DELETE FROM translations WHERE key IN (
+         SELECT key FROM translations t WHERE used_at < ?
+           AND NOT EXISTS (SELECT 1 FROM version_units u WHERE u.key = t.key)
+         ORDER BY used_at LIMIT ?)`,
+    );
+    while (unreferenced.run(now - 90 * DAY, 1_000).changes);
+    if (this.sizeBytes() <= capBytes * 0.9) return true;
+    const low = capBytes * 0.8;
+    const drain = () => {
+      while (this.sizeBytes() > low && unreferenced.run(now + 1, 500).changes);
+    };
+    drain();
+    const oldest = this.sql("SELECT id, library, path FROM documents ORDER BY opened_at").all();
+    for (const row of oldest) {
+      if (this.sizeBytes() <= low) break;
+      if (busy.has(`${row.library}\0${row.path}`)) continue;
+      this.sql("DELETE FROM documents WHERE id = ?").run(Number(row.id));
+      drain();
+    }
+    return this.sizeBytes() <= capBytes;
+  }
+}

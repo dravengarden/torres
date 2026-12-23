@@ -1,0 +1,675 @@
+import { createHash } from "node:crypto";
+import { alignEdits } from "./align.ts";
+import { type GlossaryEntry, translationKey } from "./key.ts";
+import { instructions, PROMPT_VERSION } from "./prompt.ts";
+import { keywordsChanged } from "./protected.ts";
+import { costUsd, type Effort, type Price, type Provider, ProviderError } from "./provider.ts";
+import { estimateTokens, segment, SEGMENTER_VERSION, type Unit } from "./segment.ts";
+import type { DocumentIdentity, Limits, Store } from "./store.ts";
+import { type BatchUnit, outputCap, translateBatch } from "./translate.ts";
+
+export interface Profile {
+  /** Who pays: limits and backoff apply to this name. */
+  account: string;
+  provider: Provider;
+  model: string;
+  effort: Effort;
+  price: Price;
+  limits: Limits;
+  concurrency: number;
+  targetLang: string;
+  notes: string;
+  glossary: readonly GlossaryEntry[];
+  styleRevision: number;
+}
+
+export interface Submission {
+  library: string;
+  path: string;
+  lineage: string;
+  revision: number;
+  source: string;
+  frontmatter?: boolean;
+  /** `progressive` finishes the document, `lazy` only what readers focus, and
+   * `prefetch` finishes it without a reader, after everyone else. */
+  mode: "progressive" | "lazy" | "prefetch";
+}
+
+export type UnitStatus = "waiting" | "translating" | "verified" | "unverified" | "failed";
+
+export interface UnitState {
+  index: number;
+  /** Grows with every retranslation; an older event must be ignored. */
+  generation: number;
+  status: UnitStatus;
+  translation?: string;
+  /** Verified text of the source this unit was edited from. */
+  previous?: string;
+  /** What has arrived of a unit being translated; unchecked. */
+  draft?: string;
+  reason?: string;
+}
+
+export type DegradedReason = "authentication" | "quota" | "budget" | "unavailable";
+
+export type ServiceEvent =
+  | { type: "unit"; revision: number; unit: UnitState }
+  | { type: "delta"; revision: number; index: number; generation: number; text: string }
+  | { type: "degraded"; revision: number; reason: DegradedReason | null }
+  /** Nothing that was asked for is outstanding; `complete` when every unit is final. */
+  | { type: "idle"; revision: number; complete: boolean };
+
+export interface PlanUnit extends Unit {
+  key: string;
+}
+
+export interface Snapshot {
+  id: string;
+  revision: number;
+  segmenterVersion: number;
+  units: UnitState[];
+  degraded: DegradedReason | null;
+}
+
+interface Focus {
+  seq: number;
+  visible: ReadonlySet<number>;
+  nearby: ReadonlySet<number>;
+}
+
+interface Work {
+  unit: PlanUnit;
+  state: UnitState;
+  previous?: { source: string; translation: string };
+  tries: number;
+}
+
+interface Plan {
+  id: string;
+  owner: string;
+  profile: Profile;
+  document: DocumentIdentity;
+  mode: Submission["mode"];
+  revision: number;
+  work: Work[];
+  readers: Map<string, Focus>;
+  listeners: Set<(event: ServiceEvent) => void>;
+  dispatched: boolean;
+  idle: boolean;
+  usedAt: number;
+}
+
+type Rejection = Pick<UnitState, "status" | "reason" | "translation">;
+
+interface Account {
+  running: number;
+  blockedUntil: number;
+  failures: number;
+  degraded: DegradedReason | null;
+}
+
+const FIRST_TOKENS = 300;
+const FIRST_UNITS = 3;
+const BATCH_TOKENS = 1_000;
+const BATCH_UNITS = 64;
+const MAX_TRIES = 2;
+const MAX_PLANS = 500;
+const BREAKER_FAILURES = 3;
+const BREAKER_MS = 60_000;
+const REJECTED_MS = 10 * 60_000;
+const DAY = 86_400_000;
+export const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
+
+const fresh = (work: Work) => !work.state.generation && !work.tries;
+
+export class TranslationService {
+  private readonly store: Store;
+  private readonly now: () => number;
+  private readonly plans = new Map<string, Plan>();
+  private readonly accounts = new Map<string, Account>();
+  /** Units being translated, by route and key, so that two readers pay once. */
+  private readonly flights = new Map<string, Set<{ plan: Plan; work: Work }>>();
+  /** Units that failed every try. An edit elsewhere in the document must not
+   * pay for them again right away. */
+  private readonly rejected = new Map<string, { until: number; state: Rejection }>();
+  private readonly running = new Set<Promise<void>>();
+  private wake: ReturnType<typeof setTimeout> | undefined;
+  private closed = false;
+
+  constructor(store: Store, now: () => number = Date.now) {
+    this.store = store;
+    this.now = now;
+  }
+
+  /** The same submission always joins the same plan, so repeating it after a
+   * lost response neither restarts nor pays for anything twice. */
+  submit(owner: string, profile: Profile, input: Submission): Snapshot & { plan: PlanUnit[] } {
+    const digest = createHash("sha256").update(input.source).digest("hex");
+    const id = createHash("sha256")
+      .update(
+        JSON.stringify([
+          owner,
+          input.library,
+          input.path,
+          input.lineage,
+          digest,
+          input.frontmatter ?? true,
+          profile.targetLang,
+          profile.styleRevision,
+          profile.glossary,
+          SEGMENTER_VERSION,
+        ]),
+      )
+      .digest("hex")
+      .slice(0, 32);
+    const known = this.plans.get(id);
+    if (known) {
+      known.profile = profile;
+      known.usedAt = this.now();
+      if (known.mode === "prefetch" || input.mode === "progressive")
+        known.mode = input.mode === "prefetch" ? known.mode : input.mode;
+      this.schedule();
+      return { ...this.snapshot(known), plan: known.work.map((work) => work.unit) };
+    }
+    const units: PlanUnit[] = segment(input.source, {
+      frontmatter: input.frontmatter ?? true,
+    }).map((unit) => ({
+      ...unit,
+      key: translationKey({
+        owner,
+        unit,
+        targetLang: profile.targetLang,
+        glossary: profile.glossary,
+        styleRevision: profile.styleRevision,
+      }),
+    }));
+    const document = {
+      owner,
+      library: input.library,
+      path: input.path,
+      targetLang: profile.targetLang,
+    };
+    const version = { lineage: input.lineage, revision: input.revision, digest, units };
+    const base = this.store.baseFor(document, version);
+    const edits = base ? alignEdits(base.units, units) : new Map<number, number>();
+    const stored = this.store.translations([
+      ...units.map((unit) => unit.key),
+      ...[...edits.values()].map((at) => base!.units[at]!.key),
+    ]);
+    const work = units.map((unit, index): Work => {
+      const translation = stored.get(unit.key);
+      if (translation !== undefined)
+        return {
+          unit,
+          tries: 0,
+          state: { index, generation: 0, status: "verified", translation },
+        };
+      const old = edits.has(index) ? base!.units[edits.get(index)!]! : undefined;
+      const before = old && stored.get(old.key);
+      if (!old || before === undefined)
+        return { unit, tries: 0, state: { index, generation: 0, status: "waiting" } };
+      // Old text may stand in only for the reader's own earlier revision, and
+      // never when the obligation itself changed.
+      const showable = base!.trusted && !keywordsChanged(old.source, unit.source);
+      return {
+        unit,
+        tries: 0,
+        previous: { source: old.source, translation: before },
+        state: {
+          index,
+          generation: 0,
+          status: "waiting",
+          ...(showable ? { previous: before } : {}),
+        },
+      };
+    });
+    this.store.saveVersion(document, version);
+    const plan: Plan = {
+      id,
+      owner,
+      profile,
+      document,
+      mode: input.mode,
+      revision: 0,
+      work,
+      readers: new Map(),
+      listeners: new Set(),
+      dispatched: false,
+      idle: false,
+      usedAt: this.now(),
+    };
+    this.plans.set(id, plan);
+    this.account(profile);
+    this.forgetPlans();
+    this.schedule();
+    return { ...this.snapshot(plan), plan: units };
+  }
+
+  private find(owner: string, id: string): Plan | undefined {
+    const plan = this.plans.get(id);
+    return plan?.owner === owner ? plan : undefined;
+  }
+
+  /** Subscribes and reads the state in one step, so no event is lost between. */
+  subscribe(
+    owner: string,
+    id: string,
+    listener: (event: ServiceEvent) => void,
+  ): { snapshot: Snapshot; unsubscribe: () => void } | undefined {
+    const plan = this.find(owner, id);
+    if (!plan) return undefined;
+    plan.listeners.add(listener);
+    return {
+      snapshot: this.snapshot(plan),
+      unsubscribe: () => plan.listeners.delete(listener),
+    };
+  }
+
+  /** Replaces what one reader looks at. False when the plan is forgotten. */
+  focus(
+    owner: string,
+    id: string,
+    reader: string,
+    focus: { seq: number; visible: readonly number[]; nearby: readonly number[] },
+  ): boolean {
+    const plan = this.find(owner, id);
+    if (!plan) return false;
+    const current = plan.readers.get(reader);
+    if (current && focus.seq <= current.seq) return true;
+    plan.readers.set(reader, {
+      seq: focus.seq,
+      visible: new Set(focus.visible),
+      nearby: new Set(focus.nearby),
+    });
+    plan.usedAt = this.now();
+    plan.idle = false;
+    this.schedule();
+    return true;
+  }
+
+  leave(owner: string, id: string, reader: string) {
+    this.find(owner, id)?.readers.delete(reader);
+  }
+
+  /** An explicit request also ends a pause after a failure. */
+  retranslate(owner: string, id: string, indexes: readonly number[]): boolean {
+    const plan = this.find(owner, id);
+    if (!plan) return false;
+    const account = this.account(plan.profile);
+    account.blockedUntil = 0;
+    account.failures = 0;
+    this.setDegraded(plan.profile.account, null);
+    for (const index of new Set(indexes)) {
+      const work = plan.work[index];
+      if (!work || work.state.status === "translating") continue;
+      work.tries = 0;
+      delete work.previous;
+      this.update(plan, work, { status: "waiting" }, true);
+    }
+    plan.idle = false;
+    this.schedule();
+    return true;
+  }
+
+  /** Stops new requests and waits for the running ones to settle. */
+  async close() {
+    this.closed = true;
+    if (this.wake) clearTimeout(this.wake);
+    await Promise.all(this.running);
+  }
+
+  busyDocuments(): Set<string> {
+    const open = [...this.plans.values()].filter((plan) => plan.listeners.size);
+    return new Set(open.map(({ document }) => `${document.library}\0${document.path}`));
+  }
+
+  private snapshot(plan: Plan): Snapshot {
+    return {
+      id: plan.id,
+      revision: plan.revision,
+      segmenterVersion: SEGMENTER_VERSION,
+      units: plan.work.map((work) => ({ ...work.state })),
+      degraded: this.account(plan.profile).degraded,
+    };
+  }
+
+  private emit(plan: Plan, event: ServiceEvent) {
+    for (const listener of plan.listeners) listener(event);
+  }
+
+  private update(
+    plan: Plan,
+    work: Work,
+    next: Pick<UnitState, "status"> & Partial<UnitState>,
+    restart = false,
+  ) {
+    const { index, generation, previous } = work.state;
+    const waiting = next.status === "waiting" || next.status === "translating";
+    work.state = {
+      ...(waiting && previous !== undefined ? { previous } : {}),
+      ...next,
+      index,
+      generation: restart ? generation + 1 : generation,
+    };
+    this.emit(plan, { type: "unit", revision: ++plan.revision, unit: { ...work.state } });
+  }
+
+  private account(profile: Profile): Account {
+    let account = this.accounts.get(profile.account);
+    if (!account) {
+      account = { running: 0, blockedUntil: 0, failures: 0, degraded: null };
+      this.accounts.set(profile.account, account);
+    }
+    return account;
+  }
+
+  private setDegraded(name: string, reason: DegradedReason | null) {
+    const account = this.accounts.get(name);
+    if (!account || account.degraded === reason) return;
+    account.degraded = reason;
+    for (const plan of this.plans.values())
+      if (plan.profile.account === name)
+        this.emit(plan, { type: "degraded", revision: ++plan.revision, reason });
+  }
+
+  private forgetPlans() {
+    if (this.plans.size <= MAX_PLANS) return;
+    const quiet = [...this.plans.values()]
+      .filter((plan) => !plan.listeners.size && !plan.readers.size)
+      .filter((plan) => !plan.work.some((work) => work.state.status === "translating"))
+      .toSorted((a, b) => a.usedAt - b.usedAt);
+    for (const plan of quiet.slice(0, this.plans.size - MAX_PLANS)) this.plans.delete(plan.id);
+  }
+
+  /** 0 on a screen, 1 near one, 2 the rest of an open document, 3 prefetch. */
+  private priority(plan: Plan, index: number): number | undefined {
+    let nearby = false;
+    for (const focus of plan.readers.values()) {
+      if (focus.visible.has(index)) return 0;
+      nearby ||= focus.nearby.has(index);
+    }
+    if (nearby) return 1;
+    if (plan.mode === "prefetch") return 3;
+    return plan.mode === "progressive" && plan.readers.size ? 2 : undefined;
+  }
+
+  private next(name: string): { plan: Plan; work: Work[]; background: boolean } | undefined {
+    let best:
+      | { plan: Plan; priority: number; wanted: { work: Work; priority: number }[] }
+      | undefined;
+    for (const plan of this.plans.values()) {
+      if (plan.profile.account !== name) continue;
+      const wanted = plan.work.flatMap((work, index) => {
+        const priority = work.state.status === "waiting" ? this.priority(plan, index) : undefined;
+        return priority === undefined ? [] : [{ work, priority }];
+      });
+      if (!wanted.length) continue;
+      const priority = Math.min(...wanted.map((item) => item.priority));
+      if (!best || priority < best.priority) best = { plan, priority, wanted };
+    }
+    if (!best) return undefined;
+    const { plan, priority } = best;
+    const background = priority >= 3;
+    const first = !plan.dispatched || background;
+    const batch: Work[] = [];
+    const keys = new Set<string>();
+    let tokens = 0;
+    for (const { work } of best.wanted.toSorted((a, b) => a.priority - b.priority)) {
+      if (keys.has(work.unit.key)) continue;
+      const size = estimateTokens(work.unit.source);
+      const [maxTokens, maxUnits] = first
+        ? [FIRST_TOKENS, background ? BATCH_UNITS : FIRST_UNITS]
+        : [BATCH_TOKENS, BATCH_UNITS];
+      if (batch.length && (tokens + size > maxTokens || batch.length >= maxUnits)) break;
+      // A repaired unit goes alone, so that its neighbours cannot confuse it.
+      if (batch.length && (work.tries || batch[0]!.tries)) break;
+      keys.add(work.unit.key);
+      batch.push(work);
+      tokens += size;
+    }
+    return { plan, work: batch, background };
+  }
+
+  private schedule() {
+    if (this.closed) return;
+    for (const [name, account] of this.accounts) {
+      while (account.degraded === null && account.blockedUntil <= this.now()) {
+        const next = this.next(name);
+        if (!next) break;
+        const { concurrency } = next.plan.profile;
+        // A reader who arrives should find a free slot.
+        const slots = next.background && concurrency > 1 ? concurrency - 1 : concurrency;
+        if (account.running >= slots) break;
+        if (!this.dispatch(next.plan, next.work, account)) break;
+      }
+    }
+    for (const plan of this.plans.values()) this.reportIdle(plan);
+    this.wakeLater();
+  }
+
+  private wakeLater() {
+    if (this.wake) clearTimeout(this.wake);
+    this.wake = undefined;
+    const now = this.now();
+    const times = [...this.accounts.values()].map((a) => a.blockedUntil).filter((t) => t > now);
+    if (!times.length) return;
+    this.wake = setTimeout(
+      () => {
+        for (const [name, account] of this.accounts)
+          if (
+            (account.degraded === "unavailable" || account.degraded === "budget") &&
+            account.blockedUntil <= this.now()
+          )
+            this.setDegraded(name, null);
+        this.schedule();
+      },
+      Math.min(...times) - now + 1,
+    );
+    this.wake.unref();
+  }
+
+  private reportIdle(plan: Plan) {
+    const active = plan.work.some(
+      (work, index) =>
+        work.state.status === "translating" ||
+        (work.state.status === "waiting" && this.priority(plan, index) !== undefined),
+    );
+    if (active) plan.idle = false;
+    else if (!plan.idle) {
+      plan.idle = true;
+      const complete = plan.work.every((work) => work.state.status !== "waiting");
+      this.emit(plan, { type: "idle", revision: ++plan.revision, complete });
+    }
+  }
+
+  /** Starts one request, or joins units that another plan already asked for. */
+  private dispatch(plan: Plan, batch: readonly Work[], account: Account): boolean {
+    const { profile } = plan;
+    const flightKey = (work: Work) =>
+      JSON.stringify([profile.account, profile.model, profile.effort, work.unit.key]);
+    const own: Work[] = [];
+    // Another plan may have translated, or given up on, a unit since this one
+    // was submitted. An explicit request (a later generation) is not answered
+    // from the past.
+    const stored = this.store.translations(batch.filter(fresh).map((work) => work.unit.key));
+    for (const work of batch) {
+      const translation = fresh(work) ? stored.get(work.unit.key) : undefined;
+      if (translation !== undefined) {
+        this.update(plan, work, { status: "verified", translation });
+        continue;
+      }
+      const rejection = fresh(work) ? this.rejected.get(flightKey(work)) : undefined;
+      if (rejection && rejection.until > this.now()) {
+        this.update(plan, work, rejection.state);
+        continue;
+      }
+      const flight = this.flights.get(flightKey(work));
+      if (flight) {
+        const [first] = flight;
+        const draft = first?.work.state.draft;
+        flight.add({ plan, work });
+        this.update(plan, work, {
+          status: "translating",
+          ...(draft === undefined ? {} : { draft }),
+        });
+      } else own.push(work);
+    }
+    if (!own.length) return true;
+
+    const units = own.map((work, i): BatchUnit => {
+      const { kind, source, path, column, rowLabel } = work.unit;
+      return {
+        id: String(i),
+        kind,
+        source,
+        path,
+        ...(column ? { column } : {}),
+        ...(rowLabel ? { rowLabel } : {}),
+        ...(work.previous && !work.tries ? { previous: work.previous } : {}),
+      };
+    });
+    const style = {
+      targetLang: profile.targetLang,
+      notes: profile.notes,
+      glossary: profile.glossary,
+    };
+    const prompt =
+      estimateTokens(instructions(style)) +
+      units.reduce((sum, unit) => sum + 60 + estimateTokens(JSON.stringify(unit)) * 2, 0);
+    const { price } = profile;
+    const reservedUsd =
+      (prompt * Math.max(price.input, price.cacheWrite) +
+        outputCap(units, profile.effort) * price.output) /
+      1e6;
+    const attempt = this.store.startAttempt(
+      {
+        owner: plan.owner,
+        account: profile.account,
+        model: profile.model,
+        units: units.length,
+        reservedUsd,
+      },
+      profile.limits,
+    );
+    if (attempt === null) {
+      account.blockedUntil = this.now() - (this.now() % DAY) + DAY;
+      this.setDegraded(profile.account, "budget");
+      return false;
+    }
+    plan.dispatched = true;
+    account.running++;
+    const flights = own.map((work) => {
+      const members = new Set([{ plan, work }]);
+      this.flights.set(flightKey(work), members);
+      this.update(plan, work, { status: "translating" });
+      return { key: flightKey(work), members };
+    });
+    const everyone = (i: number, act: (plan: Plan, work: Work) => void) => {
+      for (const member of flights[i]!.members) act(member.plan, member.work);
+    };
+    const land = (i: number, act: (plan: Plan, work: Work) => void) => {
+      if (this.flights.get(flights[i]!.key) !== flights[i]!.members) return;
+      this.flights.delete(flights[i]!.key);
+      everyone(i, act);
+    };
+    const retryOr =
+      (reason: string, status: "unverified" | "failed", translation?: string) =>
+      (target: Plan, work: Work) => {
+        if (++work.tries < MAX_TRIES) return this.update(target, work, { status: "waiting" });
+        const state = { status, reason, ...(translation ? { translation } : {}) };
+        for (const [key, entry] of this.rejected)
+          if (entry.until <= this.now()) this.rejected.delete(key);
+        this.rejected.set(flightKey(work), { until: this.now() + REJECTED_MS, state });
+        this.update(target, work, state);
+      };
+
+    const run = async () => {
+      let settled = false;
+      try {
+        for await (const event of translateBatch(profile, style, units)) {
+          if (event.type === "usage") {
+            if (event.usage) {
+              this.store.settleAttempt(attempt, event.usage, costUsd(event.usage, price));
+              settled = true;
+            }
+            continue;
+          }
+          const i = Number(event.id);
+          if (event.type === "delta")
+            everyone(i, (target, work) => {
+              work.state.draft = (work.state.draft ?? "") + event.text;
+              this.emit(target, {
+                type: "delta",
+                revision: ++target.revision,
+                index: work.state.index,
+                generation: work.state.generation,
+                text: event.text,
+              });
+            });
+          else if (event.type === "verified") {
+            const { key, source } = own[i]!.unit;
+            // Stored before it is announced, so a reader never sees text that a
+            // restart would lose.
+            this.store.saveTranslation(
+              plan.owner,
+              { key, source, translation: event.translation },
+              {
+                provider: profile.provider.id,
+                model: profile.model,
+                effort: profile.effort,
+                promptVersion: PROMPT_VERSION,
+              },
+            );
+            land(i, (target, work) =>
+              this.update(target, work, {
+                status: "verified",
+                translation: event.translation,
+              }),
+            );
+          } else land(i, retryOr(event.reason, "unverified", event.translation ?? undefined));
+        }
+        account.failures = 0;
+      } catch (error) {
+        const failure =
+          error instanceof ProviderError
+            ? error
+            : new ProviderError("interrupted", "internal error", true);
+        if (!settled) this.store.abandonAttempt(attempt, failure.started);
+        settled = true;
+        this.onFailure(profile.account, account, failure);
+        const blameless = ["authentication", "quota", "rate_limited"].includes(failure.code);
+        own.forEach((_, i) =>
+          land(i, (target, work) =>
+            blameless
+              ? this.update(target, work, { status: "waiting" })
+              : retryOr(failure.message, "failed")(target, work),
+          ),
+        );
+      } finally {
+        if (!settled) this.store.abandonAttempt(attempt, true);
+        account.running--;
+      }
+    };
+    const task = run().finally(() => {
+      this.running.delete(task);
+      this.schedule();
+    });
+    this.running.add(task);
+    return true;
+  }
+
+  private onFailure(name: string, account: Account, failure: ProviderError) {
+    if (failure.code === "authentication" || failure.code === "quota") {
+      this.setDegraded(name, failure.code);
+      return;
+    }
+    account.failures++;
+    if (failure.code !== "rate_limited" && account.failures >= BREAKER_FAILURES) {
+      account.blockedUntil = this.now() + BREAKER_MS;
+      this.setDegraded(name, "unavailable");
+      return;
+    }
+    const backoff = failure.retryAfterMs ?? Math.min(30_000, 500 * 2 ** (account.failures - 1));
+    account.blockedUntil = Math.max(account.blockedUntil, this.now() + backoff);
+  }
+}
