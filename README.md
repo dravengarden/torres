@@ -1,12 +1,11 @@
-# Targum
+# Torres
 
-Targum translates English Markdown for reading, block by block, with small language
+Torres translates English Markdown for reading, block by block, with small language
 models. The translation streams in while you read, an edited document costs only its
 edited blocks, and code, links and numbers are checked before anything is stored.
 
-A *targum* was an Aramaic rendering spoken beside the Hebrew text, verse by verse,
-while the original kept its authority. This works the same way: the source stays
-canonical, and a translation is a derived, disposable view of it.
+It is named after Luis de Torres, the interpreter on Columbus's first voyage. The
+source stays canonical, and a translation is a derived, disposable view of it.
 
 > **Status: early.** The service, HTTP API and client library work and are tested, but
 > no release exists and the API may change. The prompt and checks are made for
@@ -37,8 +36,8 @@ at most the `--daily-usd` limit (0.5 by default).
 
 ```bash
 npm ci
-install -m 600 /dev/stdin ~/.config/targum-openai.key   # paste the key, then Ctrl-D
-node src/dev.ts --key-file ~/.config/targum-openai.key
+install -m 600 /dev/stdin ~/.config/torres-openai.key   # paste the key, then Ctrl-D
+node src/dev.ts --key-file ~/.config/torres-openai.key
 ```
 
 It prints an address and a token for this run:

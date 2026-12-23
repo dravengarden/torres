@@ -1,6 +1,6 @@
 # Design
 
-How Targum works and why. The code is the reference for details.
+How Torres works and why. The code is the reference for details.
 
 ## Blocks
 

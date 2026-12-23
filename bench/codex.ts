@@ -54,7 +54,7 @@ function writeCatalog(home: string, directory: string, model: string): string {
 export class CodexLogin implements Provider {
   readonly id = "codex";
   readonly enforcesOutputCap = false;
-  private readonly directory = mkdtempSync(join(tmpdir(), "targum-codex-"));
+  private readonly directory = mkdtempSync(join(tmpdir(), "torres-codex-"));
   private readonly child: ChildProcess;
   private readonly replies = new Map<number, (message: Message) => void>();
   private readonly threads = new Map<string, (message: Message | null) => void>();
@@ -100,7 +100,7 @@ export class CodexLogin implements Provider {
       for (const listener of this.threads.values()) listener(null);
     });
     this.ready = this.request("initialize", {
-      clientInfo: { name: "targum-bench", title: "Benchmark", version: "1" },
+      clientInfo: { name: "torres-bench", title: "Benchmark", version: "1" },
       capabilities: { experimentalApi: true },
     }).then(() => this.write({ method: "initialized", params: {} }));
   }

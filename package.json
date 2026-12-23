@@ -1,11 +1,11 @@
 {
-  "name": "targum",
+  "name": "torres",
   "version": "0.1.0",
   "description": "Streaming, incremental Markdown translation with a translation memory",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/dravengarden/targum.git"
+    "url": "git+https://github.com/dravengarden/torres.git"
   },
   "private": true,
   "type": "module",

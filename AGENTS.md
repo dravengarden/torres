@@ -1,4 +1,4 @@
-# Targum guidance
+# Torres guidance
 
 A Markdown translation service in TypeScript, run by Node without a build step. Read the
 [README](README.md) and the [design](docs/design.md) first. Run `nix develop -c just

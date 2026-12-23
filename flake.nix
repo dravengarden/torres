@@ -1,5 +1,5 @@
 {
-  description = "Targum: streaming, incremental Markdown translation";
+  description = "Torres: streaming, incremental Markdown translation";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
