@@ -59,6 +59,8 @@ test("the example configuration is valid, and nothing is assumed or ignored", ()
     [{ price: { ...EXAMPLE.price, output: 0 } }, /positive/],
     [{ apiKey: "sk-secret" }, /unknown field/],
     [{ targetLang: "fr" }, /targetLang/],
+    [{ telemetryEndpoint: "http://collector.example:4318" }, /telemetryEndpoint/],
+    [{ telemetryEndpoint: "http://127.0.0.1:4318/v1/logs" }, /telemetryEndpoint/],
   ];
   for (const [change, message] of refused)
     assert.throws(() => parseConfig(JSON.stringify({ ...EXAMPLE, ...change })), message);
@@ -100,6 +102,10 @@ test("the server translates for its clients and says when it stops", async () =>
     assert.equal((await submit(TOKEN)).status, 200);
     for (let i = 0; i < 100 && !logs.length; i++) await new Promise((done) => setTimeout(done, 5));
     assert.deepEqual(logs, ["Translation stopped: quota"]);
+    const metrics = await (await fetch(`${base}/metrics`)).text();
+    assert.match(metrics, /^torres_requests_total\{model="gpt-6-luna",outcome="quota"\} 1$/m);
+    assert.match(metrics, /^torres_stopped\{reason="quota"\} 1$/m);
+    assert.match(metrics, /^torres_cost_usd_total\{model="gpt-6-luna"\} 0$/m);
     await assert.rejects(startServer({ ...config, port }, provider), /EADDRINUSE/);
   } finally {
     await server.close();

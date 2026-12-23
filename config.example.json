@@ -10,5 +10,6 @@
   "price": { "input": 0.1, "cachedInput": 0.01, "cacheWrite": 0.125, "output": 0.5 },
   "limits": { "dailyUsd": 0.5, "monthlyUsd": 5 },
   "concurrency": 4,
-  "targetLang": "zh-CN"
+  "targetLang": "zh-CN",
+  "telemetryEndpoint": null
 }

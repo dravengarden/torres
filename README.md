@@ -67,7 +67,11 @@ node src/serve.ts /etc/torres/config.json      # or: nix run github:dravengarden
 - **Address.** `host` must be loopback or in `100.64.0.0/10`, which overlay networks use.
 - **Database.** It holds the text of translated documents. Files are created for the
   service's user only.
-- `GET /healthz` answers 204 without a token. SIGTERM stops the service once the
+- **Telemetry.** `GET /metrics` has counters, latency and the spent budget for
+  Prometheus. With `telemetryEndpoint`, such as `http://127.0.0.1:4318`, each opened
+  document, provider request and rejection is also sent as an OTLP log record of the
+  service `torres`. Neither has document text, paths or user IDs.
+- `GET /healthz` answers 204. It and `/metrics` need no token. SIGTERM stops the service once the
   replies in progress are stored. It gives up on a reply that is silent for 30 seconds.
 
 ## HTTP API

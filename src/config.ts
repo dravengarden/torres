@@ -19,6 +19,8 @@ export interface Config {
   limits: Limits;
   concurrency: number;
   targetLang: string;
+  /** An OTLP/HTTP collector for log records, or null for none. */
+  telemetryEndpoint: string | null;
 }
 
 type Fields = Record<string, unknown>;
@@ -28,6 +30,15 @@ type Fields = Record<string, unknown>;
 const PRIVATE = new BlockList();
 PRIVATE.addSubnet("127.0.0.0", 8);
 PRIVATE.addSubnet("100.64.0.0", 10);
+
+const isPrivate = (host: string) => host === "::1" || (isIPv4(host) && PRIVATE.check(host));
+
+function origin(value: unknown, at: string): string {
+  const url = typeof value === "string" ? URL.parse(value) : null;
+  if (!url || url.protocol !== "http:" || !isPrivate(url.hostname) || url.href !== `${url.origin}/`)
+    throw new Error(`${at} must be null or like http://127.0.0.1:4318, on a private address`);
+  return url.origin;
+}
 
 function fields(value: unknown, at: string, names: readonly string[]): Fields {
   if (typeof value !== "object" || value === null || Array.isArray(value))
@@ -87,9 +98,10 @@ export function parseConfig(json: string): Config {
     "limits",
     "concurrency",
     "targetLang",
+    "telemetryEndpoint",
   ]);
-  const { host, model, effort, targetLang } = config;
-  if (typeof host !== "string" || !(host === "::1" || (isIPv4(host) && PRIVATE.check(host))))
+  const { host, model, effort, targetLang, telemetryEndpoint } = config;
+  if (typeof host !== "string" || !isPrivate(host))
     throw new Error("host must be a loopback or overlay (100.64.0.0/10) address");
   if (typeof model !== "string" || !/^[\w.:-]{1,100}$/.test(model))
     throw new Error("model must be a model name");
@@ -109,5 +121,7 @@ export function parseConfig(json: string): Config {
     limits: amounts(config.limits, "limits", ["dailyUsd", "monthlyUsd"]),
     concurrency: count(config.concurrency, "concurrency", 64),
     targetLang,
+    telemetryEndpoint:
+      telemetryEndpoint === null ? null : origin(telemetryEndpoint, "telemetryEndpoint"),
   };
 }

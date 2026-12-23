@@ -4,9 +4,18 @@ import type { DegradedReason, ServiceEvent, Submission, UnitState } from "./api.
 import { type GlossaryEntry, translationKey } from "./key.ts";
 import { instructions, PROMPT_VERSION } from "./prompt.ts";
 import { keywordsChanged } from "./protected.ts";
-import { costUsd, type Effort, type Price, type Provider, ProviderError } from "./provider.ts";
+import {
+  costUsd,
+  type Effort,
+  type FailureCode,
+  type Price,
+  type Provider,
+  ProviderError,
+  type Usage,
+} from "./provider.ts";
 import { estimateTokens, segment, SEGMENTER_VERSION, type Unit } from "./segment.ts";
 import type { DocumentIdentity, Limits, Store } from "./store.ts";
+import type { Observation } from "./telemetry.ts";
 import { type BatchUnit, outputCap, translateBatch } from "./translate.ts";
 
 export interface Profile {
@@ -101,16 +110,16 @@ export class TranslationService {
   private wake: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
 
-  private readonly onDegraded: (reason: DegradedReason | null) => void;
+  private readonly observe: (seen: Observation) => void;
 
   constructor(
     store: Store,
     now: () => number = Date.now,
-    onDegraded: (reason: DegradedReason | null) => void = () => {},
+    observe: (seen: Observation) => void = () => {},
   ) {
     this.store = store;
     this.now = now;
-    this.onDegraded = onDegraded;
+    this.observe = observe;
   }
 
   /** The same submission always joins the same plan, so repeating it after a
@@ -143,6 +152,7 @@ export class TranslationService {
       this.schedule();
       return { ...this.snapshot(known), plan: known.work.map((work) => work.unit) };
     }
+    const started = this.now();
     const units: PlanUnit[] = segment(input.source, {
       frontmatter: input.frontmatter ?? true,
     }).map((unit) => ({
@@ -213,6 +223,14 @@ export class TranslationService {
     this.plans.set(id, plan);
     this.account(profile);
     this.forgetPlans();
+    this.observe({
+      type: "document",
+      owner,
+      mode: input.mode,
+      units: units.length,
+      cached: work.filter(({ state }) => state.status === "verified").length,
+      durationMs: this.now() - started,
+    });
     this.schedule();
     return { ...this.snapshot(plan), plan: units };
   }
@@ -290,6 +308,15 @@ export class TranslationService {
     await Promise.all(this.running);
   }
 
+  /** Documents in memory and readers with an open stream. */
+  load(): { documents: number; readers: number } {
+    const plans = [...this.plans.values()];
+    return {
+      documents: plans.length,
+      readers: plans.reduce((sum, plan) => sum + plan.listeners.size, 0),
+    };
+  }
+
   busyDocuments(): Set<string> {
     const open = [...this.plans.values()].filter((plan) => plan.listeners.size);
     return new Set(open.map(({ document }) => `${document.library}\0${document.path}`));
@@ -339,7 +366,7 @@ export class TranslationService {
     const account = this.accounts.get(name);
     if (!account || account.degraded === reason) return;
     account.degraded = reason;
-    this.onDegraded(reason);
+    this.observe({ type: "degraded", reason });
     for (const plan of this.plans.values())
       if (plan.profile.account === name)
         this.emit(plan, { type: "degraded", revision: ++plan.revision, reason });
@@ -558,16 +585,26 @@ export class TranslationService {
 
     const run = async () => {
       let settled = false;
+      const started = this.now();
+      let firstTextMs: number | null = null;
+      let used: Usage | null = null;
+      let usd = reservedUsd;
+      let outcome: "ok" | FailureCode = "ok";
+      let verified = 0;
+      const rejected: string[] = [];
       try {
         for await (const event of translateBatch(profile, style, units)) {
           if (event.type === "usage") {
             if (event.usage) {
-              this.store.settleAttempt(attempt, event.usage, costUsd(event.usage, price));
+              used = event.usage;
+              usd = costUsd(used, price);
+              this.store.settleAttempt(attempt, used, usd);
               settled = true;
             }
             continue;
           }
           const i = Number(event.id);
+          firstTextMs ??= this.now() - started;
           if (event.type === "delta")
             everyone(i, (target, work) => {
               work.state.draft = (work.state.draft ?? "") + event.text;
@@ -580,6 +617,7 @@ export class TranslationService {
               });
             });
           else if (event.type === "verified") {
+            verified++;
             const { key, source } = own[i]!.unit;
             // Stored before it is announced, so a reader never sees text that a
             // restart would lose.
@@ -599,7 +637,10 @@ export class TranslationService {
                 translation: event.translation,
               }),
             );
-          } else land(i, retryOr(event.reason, "unverified", event.translation ?? undefined));
+          } else {
+            rejected.push(event.reason);
+            land(i, retryOr(event.reason, "unverified", event.translation ?? undefined));
+          }
         }
         account.failures = 0;
       } catch (error) {
@@ -607,7 +648,11 @@ export class TranslationService {
           error instanceof ProviderError
             ? error
             : new ProviderError("interrupted", "internal error", true);
-        if (!settled) this.store.abandonAttempt(attempt, failure.started);
+        outcome = failure.code;
+        if (!settled) {
+          this.store.abandonAttempt(attempt, failure.started);
+          if (!failure.started) usd = 0;
+        }
         settled = true;
         this.onFailure(profile.account, account, failure);
         const blameless = ["authentication", "quota", "rate_limited"].includes(failure.code);
@@ -621,6 +666,20 @@ export class TranslationService {
       } finally {
         if (!settled) this.store.abandonAttempt(attempt, true);
         account.running--;
+        this.observe({
+          type: "request",
+          owner: plan.owner,
+          model: profile.model,
+          effort: profile.effort,
+          outcome,
+          units: units.length,
+          verified,
+          rejected,
+          durationMs: this.now() - started,
+          firstTextMs,
+          usage: used,
+          usd,
+        });
       }
     };
     const task = run().finally(() => {
