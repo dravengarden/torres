@@ -143,8 +143,15 @@ export function createHandler(options: HttpOptions): RequestListener {
     const key = `${id}\0${reader}`;
     const stream = Symbol(reader);
     streams.set(key, stream);
+    const admitted = () => {
+      try {
+        return authenticate(request)?.owner === owner;
+      } catch {
+        return false;
+      }
+    };
     const beat = setInterval(() => {
-      if (authenticate(request)?.owner !== owner) response.destroy();
+      if (!admitted()) response.destroy();
       else if (!response.destroyed) response.write(": keep-alive\n\n");
     }, options.beatMs ?? 15_000);
     response.on("close", () => {
@@ -163,9 +170,15 @@ export function createHandler(options: HttpOptions): RequestListener {
     const client = authenticate(request);
     if (!client) throw new RequestError(401, "not authorized");
     const { owner, profile } = client;
+    const readBody = async () => {
+      const body = await readJson(request);
+      // Access may have ended while the body arrived.
+      if (authenticate(request)?.owner !== owner) throw new RequestError(401, "not authorized");
+      return body;
+    };
     const { pathname, searchParams } = new URL(request.url ?? "/", "http://service");
     if (pathname === "/v1/translations" && request.method === "POST") {
-      const body = await readJson(request);
+      const body = await readBody();
       const input = submissionOf(body);
       const focus =
         typeof body.focus === "object" && body.focus !== null
@@ -196,13 +209,13 @@ export function createHandler(options: HttpOptions): RequestListener {
     const action = `${request.method} ${match[2] ?? ""}`;
     if (action === "GET events") return events(request, response, owner, id);
     if (action === "PUT focus") {
-      const focus = focusOf(await readJson(request));
+      const focus = focusOf(await readBody());
       if (!service.focus(owner, id, focus.reader, focus))
         throw new RequestError(404, "unknown translation");
       return reply(response, 204);
     }
     if (action === "POST retranslate") {
-      if (!service.retranslate(owner, id, indexes(await readJson(request), "units")))
+      if (!service.retranslate(owner, id, indexes(await readBody(), "units")))
         throw new RequestError(404, "unknown translation");
       return reply(response, 204);
     }

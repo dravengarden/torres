@@ -65,22 +65,26 @@ export function clientsFile(
   report: (message: string) => void = console.error,
 ): (request: Pick<IncomingMessage, "headers">) => string | null {
   let version: string | undefined;
+  let failure: string | undefined;
   let clients = new Map<string, ClientEntry>();
 
   function refresh() {
-    let current = "missing";
     try {
       const { dev, ino, size, ctimeNs } = statSync(path, { bigint: true });
-      current = [dev, ino, size, ctimeNs].join();
+      const current = [dev, ino, size, ctimeNs].join();
       if (current === version) return;
       const entries = parseClients(readPrivate(path));
       clients = new Map(entries.flatMap((entry) => entry.tokenSha256.map((hash) => [hash, entry])));
+      version = current;
+      failure = undefined;
     } catch (error) {
-      if (current === version) return;
+      // Without a version the next request tries again: the cause may pass.
+      version = undefined;
       clients = new Map();
-      report(`The clients file is unusable: ${error instanceof Error ? error.message : "unknown"}`);
+      const message = error instanceof Error ? error.message : "unknown";
+      if (message !== failure) report(`The clients file is unusable: ${message}`);
+      failure = message;
     }
-    version = current;
   }
 
   refresh();

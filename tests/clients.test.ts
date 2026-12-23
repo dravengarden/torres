@@ -74,6 +74,8 @@ test("tokens rotate without a restart, and an unusable file admits nobody", () =
     chmodSync(path, 0o640);
     assert.deepEqual(admitted(), [false, false], "readable by the group");
     assert.equal(reports.length, 1, "reported once");
+    chmodSync(path, 0o600);
+    assert.deepEqual(admitted(), [false, true], "recovers");
     write(`{"${NEW}`);
     assert.deepEqual(admitted(), [false, false]);
     write(app(NEW));
@@ -106,7 +108,7 @@ test("a clients file must be exact", () => {
     assert.throws(() => parseClients(JSON.stringify(bad)), JSON.stringify(bad));
 });
 
-test("a removed token ends its open streams", async () => {
+test("a removed token ends its open streams and requests", async () => {
   const { path, write, remove } = files();
   write(app(OLD));
   const profile: Profile = {
@@ -132,10 +134,12 @@ test("a removed token ends its open streams", async () => {
   const store = new Store(":memory:");
   const service = new TranslationService(store);
   const ownerOf = clientsFile(path);
+  let broken = false;
   const server = createServer(
     createHandler({
       service,
       authenticate: (incoming) => {
+        if (broken) throw new Error("cannot check");
         const owner = ownerOf(incoming);
         return owner === null ? null : { owner, profile };
       },
@@ -165,6 +169,32 @@ test("a removed token ends its open streams", async () => {
       while (!(await reader.read()).done);
     });
     assert.equal((await events("user-1")).status, 401);
+
+    write(app(OLD));
+    const slow = await events("user-1");
+    let finish: () => void;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"units":'));
+        finish = () => {
+          controller.enqueue(new TextEncoder().encode("[]}"));
+          controller.close();
+        };
+      },
+    });
+    const late = fetch(`${base}/${id}/retranslate`, {
+      method: "POST",
+      headers,
+      body,
+      duplex: "half",
+    } as RequestInit);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    broken = true;
+    await assert.rejects(slow.text(), "a failing check ends the stream, not the process");
+    broken = false;
+    write(app(NEW));
+    finish!();
+    assert.equal((await late).status, 401, "access ended while the body arrived");
   } finally {
     server.closeAllConnections();
     server.close();
