@@ -90,6 +90,5 @@ repositories.
 
 ## Not done yet
 
-- A production server with stored credentials
 - Other language pairs, which need their own checks and prompt examples
 - Settings and usage routes

@@ -18,6 +18,8 @@
     "./client": "./src/client.ts",
     "./viewport": "./src/viewport.ts",
     "./service": "./src/service.ts",
+    "./config": "./src/config.ts",
+    "./server": "./src/server.ts",
     "./clients": "./src/clients.ts",
     "./http": "./src/http.ts",
     "./store": "./src/store.ts",

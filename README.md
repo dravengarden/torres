@@ -9,8 +9,7 @@ source stays canonical, and a translation is a derived, disposable view of it.
 
 > **Status: early.** The service, HTTP API and client library work and are tested, but
 > no release exists and the API may change. The prompt and checks are made for
-> English to Simplified Chinese. There is no production server yet:
-> [`src/dev.ts`](src/dev.ts) listens on loopback only.
+> English to Simplified Chinese.
 
 ## What it does
 
@@ -50,6 +49,26 @@ curl -s "$URL/v1/translations" -H "authorization: Bearer $TOKEN" -d '{
 }'
 curl -N "$URL/v1/translations/$ID/events?reader=me" -H "authorization: Bearer $TOKEN"
 ```
+
+## Run it as a service
+
+```bash
+node src/serve.ts /etc/torres/config.json      # or: nix run github:dravengarden/torres -- <config>
+```
+
+[`config.example.json`](config.example.json) shows every setting; all are required.
+
+- **API key.** `apiKeyFile` names a file that holds only the key and that only the
+  service's user can read. It is read once at start, so a new key needs a restart. The
+  key never reaches a log, a reply or the configuration.
+- **Limits.** `limits` counts money by UTC day and month, using `price` in USD per
+  million tokens. Check the prices against your provider's list: a price that is too low
+  lets the service spend more than the limit. Set a limit at the provider too.
+- **Address.** `host` must be loopback or in `100.64.0.0/10`, which overlay networks use.
+- **Database.** It holds the text of translated documents. Files are created for the
+  service's user only.
+- `GET /healthz` answers 204 without a token. SIGTERM stops the service once the
+  replies in progress are stored. It gives up on a reply that is silent for 30 seconds.
 
 ## HTTP API
 

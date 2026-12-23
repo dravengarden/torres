@@ -4,10 +4,10 @@
 // It listens on loopback only. Without a clients file it prints a token that is valid
 // for this run.
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
 import { parseArgs } from "node:util";
 import { clientsFile } from "./clients.ts";
+import { readApiKey } from "./files.ts";
 import { createHandler } from "./http.ts";
 import { openaiProvider } from "./openai.ts";
 import { type Profile, TranslationService } from "./service.ts";
@@ -24,13 +24,12 @@ const { values } = parseArgs({
 });
 const keyFile = values["key-file"];
 if (!keyFile) throw new Error("Pass --key-file");
-if (statSync(keyFile).mode & 0o077) throw new Error("The key file must be private (chmod 600)");
 const dailyUsd = Number(values["daily-usd"]);
 if (!(dailyUsd > 0)) throw new Error("--daily-usd must be positive");
 
 const profile: Profile = {
   account: "dev",
-  provider: openaiProvider({ apiKey: readFileSync(keyFile, "utf8").trim() }),
+  provider: openaiProvider({ apiKey: readApiKey(keyFile) }),
   model: "gpt-6-luna",
   effort: "none",
   price: { input: 0.1, cachedInput: 0.01, cacheWrite: 0.125, output: 0.5 },

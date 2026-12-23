@@ -1,0 +1,14 @@
+{
+  "host": "127.0.0.1",
+  "port": 8799,
+  "database": "/var/lib/torres/torres.db",
+  "maxDatabaseMb": 1024,
+  "clientsFile": "/var/lib/torres/clients.json",
+  "apiKeyFile": "/var/lib/torres/openai.key",
+  "model": "gpt-6-luna",
+  "effort": "none",
+  "price": { "input": 0.1, "cachedInput": 0.01, "cacheWrite": 0.125, "output": 0.5 },
+  "limits": { "dailyUsd": 0.5, "monthlyUsd": 5 },
+  "concurrency": 4,
+  "targetLang": "zh-CN"
+}

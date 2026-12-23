@@ -101,9 +101,16 @@ export class TranslationService {
   private wake: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
 
-  constructor(store: Store, now: () => number = Date.now) {
+  private readonly onDegraded: (reason: DegradedReason | null) => void;
+
+  constructor(
+    store: Store,
+    now: () => number = Date.now,
+    onDegraded: (reason: DegradedReason | null) => void = () => {},
+  ) {
     this.store = store;
     this.now = now;
+    this.onDegraded = onDegraded;
   }
 
   /** The same submission always joins the same plan, so repeating it after a
@@ -332,6 +339,7 @@ export class TranslationService {
     const account = this.accounts.get(name);
     if (!account || account.degraded === reason) return;
     account.degraded = reason;
+    this.onDegraded(reason);
     for (const plan of this.plans.values())
       if (plan.profile.account === name)
         this.emit(plan, { type: "degraded", revision: ++plan.revision, reason });

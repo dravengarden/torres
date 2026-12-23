@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, readFileSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
+import { readPrivate } from "./files.ts";
 
 /** One program that may call the service, such as a web application's backend. */
 export interface ClientEntry {
@@ -10,8 +11,6 @@ export interface ClientEntry {
   /** The client signs its own users in, and names one with `x-torres-owner`. */
   namesOwners: boolean;
 }
-
-const MAX_FILE_BYTES = 256 * 1024;
 
 export function parseClients(json: string): ClientEntry[] {
   let value: unknown;
@@ -41,19 +40,6 @@ export function parseClients(json: string): ClientEntry[] {
       throw new Error(`${at} has an unknown or invalid field`);
     return { name, tokenSha256, namesOwners };
   });
-}
-
-function readPrivate(path: string): string {
-  const file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const { mode, size } = fstatSync(file);
-    if ((mode & constants.S_IFMT) !== constants.S_IFREG || mode & 0o077)
-      throw new Error("not a private regular file (chmod 600)");
-    if (size > MAX_FILE_BYTES) throw new Error("too large");
-    return readFileSync(file, "utf8");
-  } finally {
-    closeSync(file);
-  }
 }
 
 /** The owner a request acts for, or null.
