@@ -13,6 +13,8 @@
     "node": ">=24"
   },
   "exports": {
+    "./api": "./src/api.ts",
+    "./compose": "./src/compose.ts",
     "./client": "./src/client.ts",
     "./viewport": "./src/viewport.ts",
     "./service": "./src/service.ts",

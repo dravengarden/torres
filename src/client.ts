@@ -1,9 +1,7 @@
 // The reader's side of the HTTP API, for browsers and Node. It has no UI: it
 // keeps one row per unit, says which rows changed, and never blocks reading.
-import type { DegradedReason, PlanUnit, ServiceEvent, Submission, UnitState } from "./service.ts";
+import type { ClientUnit, DegradedReason, ServiceEvent, Submission, UnitState } from "./api.ts";
 import { sseJson } from "./sse.ts";
-
-export type ClientUnit = Pick<PlanUnit, "index" | "kind" | "from" | "to" | "linePrefix" | "key">;
 
 /** What to show for a unit. Only `current` is a checked translation of the
  * present source. `updating` is the checked text of the reader's last version,

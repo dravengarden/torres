@@ -3,7 +3,8 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { assemble, estimateTokens, segment } from "../src/segment.ts";
+import { assemble } from "../src/compose.ts";
+import { estimateTokens, segment } from "../src/segment.ts";
 import { rejection } from "../src/validate.ts";
 
 const problems = new Map<string, string[]>();

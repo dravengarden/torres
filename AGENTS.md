@@ -13,8 +13,8 @@ verify` before a commit.
   varies in `requestInput`.
 - Every request to a provider goes through `Store.startAttempt`. An attempt whose result
   is unknown counts in full and is never repeated after a restart.
-- `client.ts`, `viewport.ts` and `sse.ts` must run in a browser: no `node:` imports, and
-  only type imports from the service.
+- `api.ts`, `client.ts`, `compose.ts`, `sse.ts` and `viewport.ts` must run in a browser:
+  no `node:` imports, and no imports from other modules. Projects copy these files.
 - Credentials and access control need the maintainer's approval before anyone implements
   them.
 - This repository is public. Keep private repository names, hosts, paths and document

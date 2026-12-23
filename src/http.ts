@@ -1,13 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, RequestListener, ServerResponse } from "node:http";
-import {
-  MAX_SOURCE_BYTES,
-  type Profile,
-  type ServiceEvent,
-  type Submission,
-  type TranslationService,
-  type UnitState,
-} from "./service.ts";
+import type { ServiceEvent, Submission, UnitState } from "./api.ts";
+import { MAX_SOURCE_BYTES, type Profile, type TranslationService } from "./service.ts";
 
 export interface Client {
   owner: string;

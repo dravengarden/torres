@@ -228,20 +228,3 @@ export function segment(text: string, options: { frontmatter?: boolean } = {}): 
   childrenOf(tree.topNode).forEach((node) => visit(node, false));
   return units;
 }
-
-/** The document with some units replaced; every other byte is the original. */
-export function assemble(
-  text: string,
-  units: readonly Unit[],
-  translation: (unit: Unit) => string | undefined,
-): string {
-  let out = "";
-  let at = 0;
-  for (const unit of units) {
-    const translated = translation(unit);
-    if (translated === undefined) continue;
-    out += text.slice(at, unit.from) + translated.replace(/\n/g, `\n${unit.linePrefix}`);
-    at = unit.to;
-  }
-  return out + text.slice(at);
-}

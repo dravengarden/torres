@@ -2,14 +2,10 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
+import type { ServiceEvent, Submission } from "../src/api.ts";
 import { createHandler } from "../src/http.ts";
 import { type ModelRequest, type Provider, ProviderError, type Usage } from "../src/provider.ts";
-import {
-  type Profile,
-  type ServiceEvent,
-  type Submission,
-  TranslationService,
-} from "../src/service.ts";
+import { type Profile, TranslationService } from "../src/service.ts";
 import { sseJson } from "../src/sse.ts";
 import { Store } from "../src/store.ts";
 

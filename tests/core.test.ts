@@ -3,7 +3,8 @@ import { test } from "node:test";
 import { alignEdits } from "../src/align.ts";
 import { contextClass, translationKey } from "../src/key.ts";
 import { instructions, ReplyReader, type ReplyEvent, requestInput } from "../src/prompt.ts";
-import { assemble, segment, type Unit } from "../src/segment.ts";
+import { assemble, assembleRange } from "../src/compose.ts";
+import { segment, type Unit } from "../src/segment.ts";
 import { rejection } from "../src/validate.ts";
 
 const sources = (text: string) => segment(text).map((unit) => unit.source);
@@ -226,4 +227,19 @@ test("a reply that completed without its end marker keeps the last block", () =>
     );
     assert.deepEqual(reader.finish(), []);
   }
+});
+
+test("a part of a document is assembled from the units inside it", () => {
+  const source = "# Title\n\n- First item\n  goes on\n- Second item\n";
+  const units = segment(source);
+  const from = source.indexOf("- First");
+  const to = source.indexOf("\n- Second");
+  assert.equal(
+    assembleRange(source, from, to, units, () => "第一项\n继续"),
+    "- 第一项\n  继续",
+  );
+  assert.equal(
+    assembleRange(source, 0, 7, units, () => "标题"),
+    "# 标题",
+  );
 });

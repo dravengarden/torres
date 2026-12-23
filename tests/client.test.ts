@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
+import type { Submission } from "../src/api.ts";
 import { type ReaderOptions, rowOf, TranslationReader } from "../src/client.ts";
 import { createHandler } from "../src/http.ts";
 import type { Provider } from "../src/provider.ts";
-import { type Profile, type Submission, TranslationService } from "../src/service.ts";
+import { type Profile, TranslationService } from "../src/service.ts";
 import { Store } from "../src/store.ts";
 import { DisplayGate, focusFor } from "../src/viewport.ts";
 
