@@ -1,11 +1,13 @@
 // A local instance for trying the service:
 //   node src/dev.ts --key-file <path> [--port 8799] [--db :memory:] [--daily-usd 0.5]
-// It listens on loopback only and prints a token that is valid for this run.
-// Production credentials are deliberately not implemented here.
+//     [--clients <path>]
+// It listens on loopback only. Without a clients file it prints a token that is valid
+// for this run.
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import { parseArgs } from "node:util";
+import { clientsFile } from "./clients.ts";
 import { createHandler } from "./http.ts";
 import { openaiProvider } from "./openai.ts";
 import { type Profile, TranslationService } from "./service.ts";
@@ -14,6 +16,7 @@ import { Store } from "./store.ts";
 const { values } = parseArgs({
   options: {
     "key-file": { type: "string" },
+    clients: { type: "string" },
     port: { type: "string", default: "8799" },
     db: { type: "string", default: ":memory:" },
     "daily-usd": { type: "string", default: "0.5" },
@@ -40,21 +43,25 @@ const profile: Profile = {
 };
 const store = new Store(values.db);
 const service = new TranslationService(store);
-const token = randomBytes(24).toString("base64url");
+const token = randomBytes(32).toString("base64url");
 const expected = Buffer.from(`Bearer ${token}`);
+const ownerOf = values.clients
+  ? clientsFile(values.clients)
+  : ({ headers }: IncomingMessage) => {
+      const given = Buffer.from(headers.authorization ?? "");
+      return given.length === expected.length && timingSafeEqual(given, expected) ? "dev" : null;
+    };
 const server = createServer(
   createHandler({
     service,
     authenticate: (request) => {
-      const given = Buffer.from(request.headers.authorization ?? "");
-      return given.length === expected.length && timingSafeEqual(given, expected)
-        ? { owner: "dev", profile }
-        : null;
+      const owner = ownerOf(request);
+      return owner === null ? null : { owner, profile };
     },
   }),
 );
 server.listen(Number(values.port), "127.0.0.1", () =>
-  console.log(`http://127.0.0.1:${values.port}  token ${token}`),
+  console.log(`http://127.0.0.1:${values.port}${values.clients ? "" : `  token ${token}`}`),
 );
 process.once("SIGINT", () => {
   server.close();

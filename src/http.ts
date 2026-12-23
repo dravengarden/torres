@@ -10,9 +10,11 @@ export interface Client {
 
 export interface HttpOptions {
   service: TranslationService;
-  /** Who is calling, or null. How clients prove it is the host's decision. */
+  /** Who is calling, or null. An open stream is checked again at every `beatMs`,
+   * so it ends soon after its client lost access. */
   authenticate: (request: IncomingMessage) => Client | null;
   leaveAfterMs?: number;
+  beatMs?: number;
 }
 
 const MAX_FOCUS = 1_000;
@@ -142,8 +144,9 @@ export function createHandler(options: HttpOptions): RequestListener {
     const stream = Symbol(reader);
     streams.set(key, stream);
     const beat = setInterval(() => {
-      if (!response.destroyed) response.write(": keep-alive\n\n");
-    }, 15_000);
+      if (authenticate(request)?.owner !== owner) response.destroy();
+      else if (!response.destroyed) response.write(": keep-alive\n\n");
+    }, options.beatMs ?? 15_000);
     response.on("close", () => {
       clearInterval(beat);
       unsubscribe();

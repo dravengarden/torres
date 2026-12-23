@@ -62,8 +62,35 @@ curl -N "$URL/v1/translations/$ID/events?reader=me" -H "authorization: Bearer $T
 | `DELETE /v1/translations/{id}?reader=` | Leave |
 
 Submitting the same document again joins the same translation and pays for nothing
-twice. `createHandler` in [`src/http.ts`](src/http.ts) takes an `authenticate`
-function; how callers prove who they are is up to the host.
+twice.
+
+## Who may call
+
+A caller is a program, such as your web application's backend, and proves itself with a
+random token. The service keeps only the token's SHA-256, in a private file:
+
+```bash
+TOKEN=$(openssl rand -hex 32)      # goes into the caller's own private file
+printf %s "$TOKEN" | sha256sum     # goes into clients.json, mode 600
+node src/dev.ts --key-file ~/.config/torres-openai.key --clients clients.json
+```
+
+```json
+[{ "name": "my-app", "tokenSha256": ["<64 hex digits>"], "namesOwners": true }]
+```
+
+- With `namesOwners`, the caller signs its own users in and sends the user's ID as
+  `x-torres-owner` with every request. Nobody sees or continues another owner's
+  documents, and callers do not share owners. Without it, the caller is one owner and may
+  not send the header.
+- A changed file takes effect at once. To rotate a token, list both hashes, change the
+  caller, then remove the old one. A removed token also ends its open streams, within
+  15 seconds.
+- Requests are plain HTTP. Keep them on loopback or in an encrypted private network, and
+  never let a browser hold the token.
+
+Another scheme can replace `clientsFile`: `createHandler` in
+[`src/http.ts`](src/http.ts) takes any `authenticate` function.
 
 ## Client
 

@@ -18,6 +18,7 @@
     "./client": "./src/client.ts",
     "./viewport": "./src/viewport.ts",
     "./service": "./src/service.ts",
+    "./clients": "./src/clients.ts",
     "./http": "./src/http.ts",
     "./store": "./src/store.ts",
     "./openai": "./src/openai.ts",
