@@ -14,11 +14,6 @@ try {
   const config = parseConfig(readFileSync(file, "utf8"));
   const provider = openaiProvider({ apiKey: readApiKey(config.apiKeyFile) });
   const { port, close } = await startServer(config, provider);
-  const { dailyUsd, monthlyUsd } = config.limits;
-  console.log(
-    `Torres listens on ${config.host} port ${port}, model ${config.model}, ` +
-      `at most $${dailyUsd} a day and $${monthlyUsd} a month`,
-  );
   let stopping = false;
   for (const signal of ["SIGTERM", "SIGINT"] as const)
     process.on(signal, () => {
@@ -26,6 +21,11 @@ try {
       stopping = true;
       void close().then(() => process.exit(0));
     });
+  const { dailyUsd, monthlyUsd } = config.limits;
+  console.log(
+    `Torres listens on ${config.host} port ${port}, model ${config.model}, ` +
+      `at most $${dailyUsd} a day and $${monthlyUsd} a month`,
+  );
 } catch (error) {
   console.error(`Torres cannot start: ${error instanceof Error ? error.message : "unknown"}`);
   process.exit(1);
