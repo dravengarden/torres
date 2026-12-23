@@ -1,4 +1,5 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import type { UsageDay, UsageRequest } from "./api.ts";
 import type { Usage } from "./provider.ts";
 
 const DAY = 86_400_000;
@@ -270,6 +271,56 @@ export class Store {
         ).get(account, start)!.usd,
       );
     return { dayUsd: since(now - (now % DAY)), monthUsd: since(startOfMonth(now)) };
+  }
+
+  /** An account's requests by UTC day, and the newest ones. */
+  usage(
+    account: string,
+    days: number,
+    newest: number,
+  ): { days: UsageDay[]; recent: UsageRequest[] } {
+    const now = this.now();
+    const since = now - (now % DAY) - (days - 1) * DAY;
+    const byDay = this.sql(
+      `SELECT started_at / ${DAY} AS day, count(*) AS requests, sum(state = 'unknown') AS lost,
+         sum(units) AS units, sum(coalesce(usd, reserved_usd)) AS usd,
+         sum(coalesce(input, 0)) AS input, sum(coalesce(output, 0)) AS output
+       FROM attempts WHERE account = ? AND started_at >= ? AND state <> 'not_started'
+       GROUP BY 1 ORDER BY 1`,
+    ).all(account, since);
+    const recent = this.sql(
+      `SELECT * FROM attempts WHERE account = ? AND started_at >= ? ORDER BY id DESC LIMIT ?`,
+    ).all(account, since, newest);
+    const states: Record<string, UsageRequest["state"]> = {
+      running: "running",
+      settled: "settled",
+      unknown: "lost",
+      not_started: "refused",
+    };
+    return {
+      days: byDay.map((row) => ({
+        day: new Date(Number(row.day) * DAY).toISOString().slice(0, 10),
+        requests: Number(row.requests),
+        lost: Number(row.lost),
+        units: Number(row.units),
+        usd: Number(row.usd),
+        tokensInput: Number(row.input),
+        tokensOutput: Number(row.output),
+      })),
+      recent: recent.map((row) => {
+        const state = states[String(row.state)]!;
+        return {
+          id: Number(row.id),
+          client: String(row.owner).split("/", 1)[0]!,
+          model: String(row.model),
+          state,
+          units: Number(row.units),
+          usd: state === "refused" ? 0 : Number(row.usd ?? row.reserved_usd),
+          startedAt: Number(row.started_at),
+          finishedAt: row.finished_at === null ? null : Number(row.finished_at),
+        };
+      }),
+    };
   }
 
   /** Reserves the worst case before the call, or returns null at a limit. */

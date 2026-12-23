@@ -1,0 +1,7 @@
+{
+    "host": "127.0.0.1",
+    "port": 8798,
+    "service": "http://127.0.0.1:8799",
+    "tokenFile": "/var/lib/torres-console/token",
+    "allowedHosts": ["127.0.0.1:8798"]
+}

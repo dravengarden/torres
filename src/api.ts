@@ -47,3 +47,48 @@ export interface ClientUnit {
   /** Equal keys share a translation. */
   key: string;
 }
+
+/** Requests to the provider that started on one UTC day. */
+export interface UsageDay {
+  /** `YYYY-MM-DD`. */
+  day: string;
+  requests: number;
+  /** Requests whose result never arrived; their reservation counts in full. */
+  lost: number;
+  units: number;
+  usd: number;
+  tokensInput: number;
+  tokensOutput: number;
+}
+
+export interface UsageRequest {
+  id: number;
+  client: string;
+  model: string;
+  /** `refused` means that the provider did no work and nothing is paid. */
+  state: "running" | "settled" | "lost" | "refused";
+  units: number;
+  usd: number;
+  startedAt: number;
+  finishedAt: number | null;
+}
+
+/** What the service does and spends, over all its clients. Numbers and client names
+ * only: never document text, paths or user IDs. */
+export interface ServiceUsage {
+  now: number;
+  model: string;
+  effort: string;
+  targetLang: string;
+  /** Why no new translation starts, or null. */
+  stopped: DegradedReason | null;
+  limits: { dailyUsd: number; monthlyUsd: number };
+  spent: { dayUsd: number; monthUsd: number };
+  documents: number;
+  readers: number;
+  databaseBytes: number;
+  /** The last 30 days, oldest first, without days that had no request. */
+  days: UsageDay[];
+  /** The newest requests, newest first. */
+  recent: UsageRequest[];
+}

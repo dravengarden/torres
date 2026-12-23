@@ -83,6 +83,7 @@ node src/serve.ts /etc/torres/config.json      # or: nix run github:dravengarden
 | `PUT /v1/translations/{id}/focus` | Replace what this reader has on and near the screen |
 | `POST /v1/translations/{id}/retranslate` | Translate chosen blocks again |
 | `DELETE /v1/translations/{id}?reader=` | Leave |
+| `GET /v1/usage` | Limits, cost by day and the newest requests, in numbers only |
 
 Submitting the same document again joins the same translation and pays for nothing
 twice.
@@ -114,6 +115,11 @@ node src/dev.ts --key-file ~/.config/torres-openai.key --clients clients.json
 
 Another scheme can replace `clientsFile`: `createHandler` in
 [`src/http.ts`](src/http.ts) takes any `authenticate` function.
+
+## Console
+
+A web page to translate a document and watch the budget. It runs as its own program with
+its own token, and signs nobody in: see [docs/console.md](docs/console.md).
 
 ## Client
 

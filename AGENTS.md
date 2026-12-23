@@ -16,6 +16,8 @@ verify` before a commit.
   is unknown counts in full and is never repeated after a restart.
 - `api.ts`, `client.ts`, `compose.ts`, `sse.ts` and `viewport.ts` must run in a browser:
   no `node:` imports, and no imports from other modules. Projects copy these files.
+- `web/` is the console. Read [docs/console.md](docs/console.md) before changing it, and look
+  at the result on a phone and a desktop, light and dark.
 - Credentials and access control need the maintainer's approval before anyone implements
   them.
 - This repository is public. Keep private repository names, hosts, paths and document

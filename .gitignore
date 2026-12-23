@@ -4,3 +4,4 @@ bench/out/
 result
 *.db
 *.db-*
+web/dist/

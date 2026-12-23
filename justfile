@@ -1,12 +1,13 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-sources := "src tests bench"
+sources := "src tests bench web/src web/vite.config.ts"
 
 default:
     @just --list
 
 install:
     npm ci --ignore-scripts --no-audit --no-fund
+    npm ci --prefix web --ignore-scripts --no-audit --no-fund
 
 fmt:
     oxfmt {{ sources }}
@@ -20,11 +21,19 @@ lint:
 
 typecheck:
     tsgo --noEmit -p tsconfig.json
+    tsgo --noEmit -p web/tsconfig.json
 
 test:
     node --test "tests/*.test.ts"
 
-verify: install format-check lint typecheck test
+build:
+    npm run build --prefix web
+
+# The console with an invented translation, on http://127.0.0.1:8798.
+demo: build
+    node tests/demo.ts
+
+verify: install format-check lint typecheck test build
 
 # Check the segmenter and validator against every document of some Git repositories.
 corpus-check +repositories:

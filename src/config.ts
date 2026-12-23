@@ -31,16 +31,16 @@ const PRIVATE = new BlockList();
 PRIVATE.addSubnet("127.0.0.0", 8);
 PRIVATE.addSubnet("100.64.0.0", 10);
 
-const isPrivate = (host: string) => host === "::1" || (isIPv4(host) && PRIVATE.check(host));
+export const isPrivate = (host: string) => host === "::1" || (isIPv4(host) && PRIVATE.check(host));
 
-function origin(value: unknown, at: string): string {
+export function origin(value: unknown, at: string): string {
   const url = typeof value === "string" ? URL.parse(value) : null;
   if (!url || url.protocol !== "http:" || !isPrivate(url.hostname) || url.href !== `${url.origin}/`)
     throw new Error(`${at} must be null or like http://127.0.0.1:4318, on a private address`);
   return url.origin;
 }
 
-function fields(value: unknown, at: string, names: readonly string[]): Fields {
+export function fields(value: unknown, at: string, names: readonly string[]): Fields {
   if (typeof value !== "object" || value === null || Array.isArray(value))
     throw new Error(`${at} must be an object`);
   const unknown = Object.keys(value).find((name) => !names.includes(name));
@@ -64,13 +64,13 @@ function amounts<Name extends string>(
   return given as Record<Name, number>;
 }
 
-function count(value: unknown, at: string, max: number): number {
+export function count(value: unknown, at: string, max: number): number {
   if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > max)
     throw new Error(`${at} must be a whole number from 1 to ${max}`);
   return value as number;
 }
 
-function path(value: unknown, at: string): string {
+export function path(value: unknown, at: string): string {
   if (typeof value !== "string" || !isAbsolute(value))
     throw new Error(`${at} must be an absolute path`);
   return value;

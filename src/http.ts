@@ -201,6 +201,8 @@ export function createHandler(options: HttpOptions): RequestListener {
         states: units.filter((unit: UnitState) => visible.has(unit.index)),
       });
     }
+    if (pathname === "/v1/usage" && request.method === "GET")
+      return reply(response, 200, service.usage(profile));
     const match = /^\/v1\/translations\/([0-9a-f]{32})(?:\/(events|focus|retranslate))?$/.exec(
       pathname,
     );

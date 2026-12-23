@@ -36,11 +36,51 @@
         let
           pkgs = nixpkgs.legacyPackages.${system};
           inherit (nixpkgs.lib) fileset;
+          version = (nixpkgs.lib.importJSON ./package.json).version;
+          pages = pkgs.buildNpmPackage {
+            pname = "torres-console-pages";
+            inherit version;
+            src = fileset.toSource {
+              root = ./.;
+              fileset = fileset.unions [
+                ./src
+                ./tsconfig.json
+                (fileset.difference ./web (
+                  fileset.unions [
+                    (fileset.maybeMissing ./web/node_modules)
+                    (fileset.maybeMissing ./web/dist)
+                  ]
+                ))
+              ];
+            };
+            sourceRoot = "source/web";
+            nodejs = pkgs.nodejs_24;
+            npmDeps = pkgs.importNpmLock { npmRoot = ./web; };
+            npmConfigHook = pkgs.importNpmLock.npmConfigHook;
+            installPhase = "cp -r dist $out";
+          };
         in
         {
+          # Without the provider's code: the console needs only its own token.
+          console =
+            pkgs.runCommand "torres-console-${version}"
+              {
+                nativeBuildInputs = [ pkgs.makeWrapper ];
+                meta.mainProgram = "torres-console";
+              }
+              ''
+                mkdir -p $out/lib/torres/src $out/lib/torres/web
+                cp ${./src/console.ts} $out/lib/torres/src/console.ts
+                cp ${./src/config.ts} $out/lib/torres/src/config.ts
+                cp ${./src/files.ts} $out/lib/torres/src/files.ts
+                cp ${./package.json} $out/lib/torres/package.json
+                cp -r ${pages} $out/lib/torres/web/dist
+                makeWrapper ${pkgs.nodejs_24}/bin/node $out/bin/torres-console \
+                  --add-flags $out/lib/torres/src/console.ts
+              '';
           default = pkgs.buildNpmPackage {
             pname = "torres";
-            version = (nixpkgs.lib.importJSON ./package.json).version;
+            inherit version;
             src = fileset.toSource {
               root = ./.;
               fileset = fileset.unions [

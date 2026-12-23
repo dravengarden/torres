@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { alignEdits } from "./align.ts";
-import type { DegradedReason, ServiceEvent, Submission, UnitState } from "./api.ts";
+import type { DegradedReason, ServiceEvent, ServiceUsage, Submission, UnitState } from "./api.ts";
 import { type GlossaryEntry, translationKey } from "./key.ts";
 import { instructions, PROMPT_VERSION } from "./prompt.ts";
 import { keywordsChanged } from "./protected.ts";
@@ -92,6 +92,8 @@ const BREAKER_FAILURES = 3;
 const BREAKER_MS = 60_000;
 const REJECTED_MS = 10 * 60_000;
 const DAY = 86_400_000;
+const USAGE_DAYS = 30;
+const USAGE_REQUESTS = 50;
 export const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
 
 const fresh = (work: Work) => !work.state.generation && !work.tries;
@@ -314,6 +316,22 @@ export class TranslationService {
     return {
       documents: plans.length,
       readers: plans.reduce((sum, plan) => sum + plan.listeners.size, 0),
+    };
+  }
+
+  usage(profile: Profile): ServiceUsage {
+    const { account, model, effort, targetLang, limits } = profile;
+    return {
+      now: this.now(),
+      model,
+      effort,
+      targetLang,
+      stopped: this.accounts.get(account)?.degraded ?? null,
+      limits,
+      spent: this.store.spent(account),
+      ...this.load(),
+      databaseBytes: this.store.sizeBytes(),
+      ...this.store.usage(account, USAGE_DAYS, USAGE_REQUESTS),
     };
   }
 
