@@ -119,7 +119,9 @@ export class Store {
     this.now = now;
     this.db = new DatabaseSync(path, { timeout: 5_000 });
     this.db.exec(
-      "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+      "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;" +
+        // Deleted text is overwritten, so `erase` also covers what `collect` removed before.
+        "PRAGMA secure_delete = ON;",
     );
     this.db.exec(SCHEMA);
     // The process that ran these is gone. Their cost is not known, so the
@@ -258,6 +260,20 @@ export class Store {
            ORDER BY revision DESC, id DESC LIMIT 2)`,
       ).run(documentId, version.lineage);
     });
+  }
+
+  /** Deletes an owner's documents in a library, and every translation of the owner
+   * that no remaining version uses: nothing links those of older versions to a
+   * library. Returns whether the text has also left the write-ahead log. */
+  erase(owner: string, library: string): boolean {
+    this.transaction(() => {
+      this.sql("DELETE FROM documents WHERE owner = ? AND library = ?").run(owner, library);
+      this.sql(
+        `DELETE FROM translations WHERE owner = ?
+           AND NOT EXISTS (SELECT 1 FROM version_units u WHERE u.key = translations.key)`,
+      ).run(owner);
+    });
+    return Number(this.sql("PRAGMA wal_checkpoint(TRUNCATE)").get()!.busy) === 0;
   }
 
   /** What an account has spent or may still have to pay. */

@@ -122,8 +122,12 @@ export function createHandler(options: HttpOptions): RequestListener {
       else if (!response.destroyed)
         response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
-    const subscription = service.subscribe(owner, id, (event: ServiceEvent) =>
-      send(event.type, event),
+    const subscription = service.subscribe(
+      owner,
+      id,
+      (event: ServiceEvent) => send(event.type, event),
+      // Not `end`: a slow reader would still receive the buffered text.
+      () => response.destroy(),
     );
     if (!subscription) throw new RequestError(404, "unknown translation");
     const { snapshot, unsubscribe } = subscription;
@@ -203,6 +207,11 @@ export function createHandler(options: HttpOptions): RequestListener {
     }
     if (pathname === "/v1/usage" && request.method === "GET")
       return reply(response, 200, service.usage(profile));
+    if (pathname === "/v1/documents" && request.method === "DELETE") {
+      const library = text(Object.fromEntries(searchParams), "library", 500);
+      if (service.erase(owner, library)) return reply(response, 204);
+      throw new RequestError(503, "the text is not erased from disk yet; repeat the request");
+    }
     const match = /^\/v1\/translations\/([0-9a-f]{32})(?:\/(events|focus|retranslate))?$/.exec(
       pathname,
     );

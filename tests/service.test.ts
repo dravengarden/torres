@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { ServiceEvent, Submission } from "../src/api.ts";
 import { createHandler } from "../src/http.ts";
@@ -385,5 +389,173 @@ test("the HTTP API returns the plan, streams a snapshot and live results, and ch
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
     await service.close();
+  }
+});
+
+test("erasing a library leaves no text of it on disk and spares every other document", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "torres-"));
+  const path = join(directory, "torres.db");
+  const onDisk = (words: string) =>
+    [path, `${path}-wal`].some((file) => existsSync(file) && readFileSync(file).includes(words));
+  const fake = fakeProvider();
+  const store = new Store(path);
+  const service = new TranslationService(store);
+  const p = profile(fake.provider);
+  const read = async (owner: string, over: Partial<Submission>, ...texts: string[]) => {
+    const { id, units } = service.submit(owner, p, document(paragraphs(...texts), over));
+    service.focus(owner, id, "r", look(units.map((unit) => unit.index)));
+    await settle();
+    return id;
+  };
+  const long = `Secret long words ${"and more of them ".repeat(1_000)}`.trim();
+  try {
+    await read("o", { library: "gone" }, "Secret old words.", "Shared words.");
+    await read("o", { library: "gone", revision: 2 }, "Secret middle words.", "Shared words.");
+    await read("o", { library: "gone", revision: 3 }, "Secret new words.", long, "Shared words.");
+    const kept = await read("o", { library: "kept" }, "Shared words.", "Kept words.");
+    await read("p", { library: "gone" }, "Words of another owner.");
+    for (const words of ["Secret old", "Secret middle", "Secret new", "Secret long"])
+      assert.equal(onDisk(words), true, words);
+    const { requests } = service.usage(p).days[0]!;
+
+    assert.equal(service.erase("o", "gone"), true);
+    assert.equal(onDisk("Secret"), false);
+    assert.equal(statSync(`${path}-wal`).size, 0);
+    assert.equal(service.erase("o", "gone"), true, "repeating it is fine");
+    assert.equal(service.erase("o", "never seen"), true);
+    assert.equal(service.usage(p).days[0]!.requests, requests, "the cost still counts");
+    assert.equal(service.focus("o", kept, "r", look([0], [], 2)), true);
+
+    const paid = fake.requests.length;
+    await read("o", { library: "kept", path: "b.md" }, "Shared words.", "Kept words.");
+    await read("p", { library: "gone", path: "b.md" }, "Words of another owner.");
+    assert.equal(fake.requests.length, paid, "other documents keep their translations");
+  } finally {
+    await service.close();
+    store.close();
+    rmSync(directory, { recursive: true });
+  }
+});
+
+test("a reply that arrives after an erase is kept only for the owner's other documents", async () => {
+  const fake = fakeProvider({ hold: true });
+  const store = new Store(":memory:");
+  const service = new TranslationService(store);
+  const p = profile(fake.provider, { concurrency: 2 });
+  const gone = service.submit("o", p, document("Secret.\n\nShared.", { library: "gone" }));
+  const kept = service.submit("o", p, document("Shared.", { library: "kept" }));
+  let ended = 0;
+  const events: ServiceEvent[] = [];
+  service.subscribe(
+    "o",
+    gone.id,
+    (event) => events.push(event),
+    () => ended++,
+  );
+  service.focus("o", gone.id, "r", look([0, 1]));
+  service.focus("o", kept.id, "r", look([0]));
+  await settle();
+  assert.equal(fake.requests.length, 1);
+  const seen = events.length;
+
+  assert.equal(service.erase("o", "gone"), true);
+  assert.equal(ended, 1);
+  assert.equal(
+    service.subscribe("o", gone.id, () => {}),
+    undefined,
+  );
+  assert.equal(service.retranslate("o", gone.id, [0]), false);
+  fake.release();
+  await settle();
+  assert.equal(events.length, seen, "nothing more is announced");
+  assert.equal(fake.requests.length, 1, "nothing more is asked for");
+  const keys = [...gone.plan, ...kept.plan].map((unit) => unit.key);
+  assert.deepEqual([...store.translations(keys).values()], ["译：Shared."]);
+  await service.close();
+});
+
+test("an erase forgets rejected answers, and a failing reply starts no new request", async () => {
+  const fake = fakeProvider({ edit: () => "`invented`" });
+  const service = new TranslationService(new Store(":memory:"));
+  const p = profile(fake.provider);
+  const read = async () => {
+    const { id } = service.submit("o", p, document("Secret words here."));
+    service.focus("o", id, "r", look([0]));
+    await settle();
+  };
+  await read();
+  assert.equal(fake.requests.length, 2);
+  service.erase("o", "repo");
+  await read();
+  assert.equal(fake.requests.length, 4, "the old answer is not shown again");
+  await service.close();
+
+  const held = fakeProvider({ hold: true });
+  held.failures.push(new ProviderError("interrupted", "lost", true));
+  const other = new TranslationService(new Store(":memory:"));
+  const { id } = other.submit("o", profile(held.provider), document("Secret words here."));
+  other.focus("o", id, "r", look([0]));
+  await settle();
+  other.erase("o", "repo");
+  held.release();
+  await settle();
+  assert.equal(held.requests.length, 1);
+  await other.close();
+});
+
+test("the erase route ends streams and answers 503 while another reader holds the log", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "torres-"));
+  const path = join(directory, "torres.db");
+  const store = new Store(path);
+  const service = new TranslationService(store);
+  const p = profile(fakeProvider().provider);
+  const server = createServer(
+    createHandler({
+      service,
+      authenticate: ({ headers }) =>
+        headers.authorization ? { owner: headers.authorization, profile: p } : null,
+    }),
+  );
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+  const call = (url: string, method = "GET", owner = "o", body?: unknown) =>
+    fetch(`${base}${url}`, {
+      method,
+      headers: { authorization: owner },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+  const other = new DatabaseSync(path);
+  try {
+    const submitted = await call("/translations", "POST", "o", document("Secret words."));
+    const { id } = (await submitted.json()) as { id: string };
+    const stream = await call(`/translations/${id}/events?reader=r`);
+    const ended = stream.text().then(
+      () => true,
+      () => true,
+    );
+    for (const url of [
+      "/documents",
+      "/documents?library=",
+      `/documents?library=${"x".repeat(501)}`,
+    ])
+      assert.equal((await call(url, "DELETE")).status, 400);
+    assert.equal((await call("/documents?library=repo", "DELETE", "p")).status, 204);
+    assert.equal((await call(`/translations/${id}/events`)).status, 200, "another owner's stays");
+
+    other.exec("BEGIN");
+    other.prepare("SELECT count(*) FROM documents").get();
+    assert.equal((await call("/documents?library=repo", "DELETE")).status, 503);
+    assert.equal(await ended, true);
+    assert.equal((await call(`/translations/${id}/events`)).status, 404);
+    other.exec("COMMIT");
+    assert.equal((await call("/documents?library=repo", "DELETE")).status, 204);
+    assert.equal(readFileSync(path).includes("Secret words"), false);
+  } finally {
+    other.close();
+    server.closeAllConnections();
+    server.close();
+    await service.close();
+    store.close();
+    rmSync(directory, { recursive: true });
   }
 });

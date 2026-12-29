@@ -67,7 +67,8 @@ interface Plan {
   revision: number;
   work: Work[];
   readers: Map<string, Focus>;
-  listeners: Set<(event: ServiceEvent) => void>;
+  /** What to call for each event, and when the plan is erased. */
+  listeners: Map<(event: ServiceEvent) => void, () => void>;
   dispatched: boolean;
   idle: boolean;
   usedAt: number;
@@ -107,7 +108,7 @@ export class TranslationService {
   private readonly flights = new Map<string, Set<{ plan: Plan; work: Work }>>();
   /** Units that failed every try. An edit elsewhere in the document must not
    * pay for them again right away. */
-  private readonly rejected = new Map<string, { until: number; state: Rejection }>();
+  private readonly rejected = new Map<string, { owner: string; until: number; state: Rejection }>();
   private readonly running = new Set<Promise<void>>();
   private wake: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
@@ -217,7 +218,7 @@ export class TranslationService {
       revision: 0,
       work,
       readers: new Map(),
-      listeners: new Set(),
+      listeners: new Map(),
       dispatched: false,
       idle: false,
       usedAt: this.now(),
@@ -247,10 +248,11 @@ export class TranslationService {
     owner: string,
     id: string,
     listener: (event: ServiceEvent) => void,
+    erased: () => void = () => {},
   ): { snapshot: Snapshot; unsubscribe: () => void } | undefined {
     const plan = this.find(owner, id);
     if (!plan) return undefined;
-    plan.listeners.add(listener);
+    plan.listeners.set(listener, erased);
     return {
       snapshot: this.snapshot(plan),
       unsubscribe: () => plan.listeners.delete(listener),
@@ -281,6 +283,23 @@ export class TranslationService {
 
   leave(owner: string, id: string, reader: string) {
     this.find(owner, id)?.readers.delete(reader);
+  }
+
+  /** Forgets an owner's library, in memory and in the store. A reply in progress is
+   * still paid for, but only kept for the owner's other documents. Returns false
+   * while a copy may be left on disk; calling again finishes the work. */
+  erase(owner: string, library: string): boolean {
+    for (const plan of this.plans.values()) {
+      if (plan.owner !== owner || plan.document.library !== library) continue;
+      this.plans.delete(plan.id);
+      for (const [key, members] of this.flights) {
+        for (const member of members) if (member.plan === plan) members.delete(member);
+        if (!members.size) this.flights.delete(key);
+      }
+      for (const erased of plan.listeners.values()) erased();
+    }
+    for (const [key, entry] of this.rejected) if (entry.owner === owner) this.rejected.delete(key);
+    return this.store.erase(owner, library);
   }
 
   /** An explicit request also ends a pause after a failure. */
@@ -351,7 +370,7 @@ export class TranslationService {
   }
 
   private emit(plan: Plan, event: ServiceEvent) {
-    for (const listener of plan.listeners) listener(event);
+    for (const listener of plan.listeners.keys()) listener(event);
   }
 
   private update(
@@ -597,7 +616,11 @@ export class TranslationService {
         const state = { status, reason, ...(translation ? { translation } : {}) };
         for (const [key, entry] of this.rejected)
           if (entry.until <= this.now()) this.rejected.delete(key);
-        this.rejected.set(flightKey(work), { until: this.now() + REJECTED_MS, state });
+        this.rejected.set(flightKey(work), {
+          owner: target.owner,
+          until: this.now() + REJECTED_MS,
+          state,
+        });
         this.update(target, work, state);
       };
 
@@ -636,6 +659,8 @@ export class TranslationService {
             });
           else if (event.type === "verified") {
             verified++;
+            // Everyone who asked for it was erased.
+            if (!flights[i]!.members.size) continue;
             const { key, source } = own[i]!.unit;
             // Stored before it is announced, so a reader never sees text that a
             // restart would lose.
