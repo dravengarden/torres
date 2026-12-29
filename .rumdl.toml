@@ -1,3 +1,7 @@
 [global]
 disable = ["MD013"]
 respect_gitignore = true
+
+# The README shows one picture per color scheme, which Markdown cannot.
+[MD033]
+allowed_elements = ["a", "picture", "source", "img"]

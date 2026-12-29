@@ -18,6 +18,8 @@ verify` before a commit.
   no `node:` imports, and no imports from other modules. Projects copy these files.
 - `web/` is the console. Read [docs/console.md](docs/console.md) before changing it, and look
   at the result on a phone and a desktop, light and dark.
+- `site/` is the website, in English and Chinese. It runs the real segmenter, alignment and
+  checks on an invented document in `document.ts`. Change both languages together.
 - Credentials and access control need the maintainer's approval before anyone implements
   them.
 - This repository is public. Keep private repository names, hosts, paths and document

@@ -6,7 +6,7 @@ translation as it arrives, and see what the service does and spends.
 ## Run it
 
 The console is another client of the service. Give it a token as the
-[README](../README.md#who-may-call) describes, without `namesOwners`, and write the token
+[service guide](service.md#who-may-call) describes, without `namesOwners`, and write the token
 to a private file. Then:
 
 ```bash

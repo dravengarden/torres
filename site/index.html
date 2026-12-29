@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en" data-ui="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Torres: read English Markdown in Chinese</title>
+    <meta
+      name="description"
+      content="A self-hosted service that translates English Markdown into Simplified Chinese block by block, and pays again only for the blocks you edit."
+    />
+    <meta property="og:title" content="Torres" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://dravengarden.github.io/torres/" />
+    <meta
+      property="og:description"
+      content="Edit a paragraph. Translate a paragraph. A self-hosted service that translates English Markdown into Simplified Chinese."
+    />
+    <meta property="og:image" content="https://dravengarden.github.io/torres/demo-light.png" />
+    <link rel="canonical" href="https://dravengarden.github.io/torres/" />
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./styles.css" />
+    <script>
+      // Before the first paint, so that the page does not change its language in view.
+      (() => {
+        const asked = new URLSearchParams(location.search).get("lang");
+        let kept = null;
+        try {
+          kept = localStorage.getItem("torres-ui");
+        } catch {}
+        const ui = asked ?? kept ?? navigator.language;
+        if (ui.startsWith("zh")) document.documentElement.dataset.ui = "zh";
+      })();
+    </script>
+  </head>
+  <body>
+    <header class="hero">
+      <nav class="wide">
+        <a class="brand" href="./"><img src="./icon.svg" alt="" width="28" height="28" />Torres</a>
+        <a href="https://github.com/dravengarden/torres#readme"
+          ><span class="en">Documentation</span><span class="zh" lang="zh-CN">文档</span></a
+        >
+        <a href="https://github.com/dravengarden/torres">GitHub</a>
+        <button id="language" type="button" lang="zh-CN">中文</button>
+      </nav>
+      <div class="wide opening">
+        <h1>
+          <span class="en">Edit a paragraph. <br />Translate a paragraph.</span>
+          <span class="zh" lang="zh-CN">改一段，<br />只译一段。</span>
+        </h1>
+        <div class="lead">
+          <p class="en">
+            Torres is a service you run yourself. It translates English Markdown into Simplified
+            Chinese for reading, and keeps every checked block, so a new version of a document costs
+            only what changed.
+          </p>
+          <p class="zh" lang="zh-CN">
+            Torres 是一个自己部署的服务，把英文 Markdown
+            译成简体中文供你阅读。通过检查的段落都会保存，文档更新后，只需为改动的部分付费。
+          </p>
+          <a class="action" href="#run"
+            ><span class="en">Run Torres</span><span class="zh" lang="zh-CN">运行 Torres</span></a
+          >
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section class="wide demo" id="demo">
+        <h2 class="unseen">
+          <span class="en">Try it</span><span class="zh" lang="zh-CN">试一试</span>
+        </h2>
+        <div class="sheet">
+          <div class="controls">
+            <div class="group" role="group" aria-labelledby="edit-label">
+              <p id="edit-label">
+                <span class="en">Edit the document</span
+                ><span class="zh" lang="zh-CN">修改文档</span>
+              </p>
+              <button type="button" data-edit="limit" aria-pressed="false">
+                <span class="en">Raise 30 s to 60 s</span
+                ><span class="zh" lang="zh-CN">30 秒改为 60 秒</span>
+              </button>
+              <button type="button" data-edit="rule" aria-pressed="false">
+                <span class="en">MUST to SHOULD</span
+                ><span class="zh" lang="zh-CN">MUST 改为 SHOULD</span>
+              </button>
+              <button type="button" data-edit="added" aria-pressed="false">
+                <span class="en">Add a line</span><span class="zh" lang="zh-CN">增加一条</span>
+              </button>
+              <button type="button" data-edit="wrapped" aria-pressed="false">
+                <span class="en">Rewrap the text</span><span class="zh" lang="zh-CN">重新折行</span>
+              </button>
+            </div>
+            <div class="group" role="group" aria-labelledby="slip-label">
+              <p id="slip-label">
+                <span class="en">Make the model slip</span
+                ><span class="zh" lang="zh-CN">让模型出错</span>
+              </p>
+              <button type="button" class="slip" data-slip="number">
+                <span class="en">Lose a number</span><span class="zh" lang="zh-CN">丢掉数字</span>
+              </button>
+              <button type="button" class="slip" data-slip="code">
+                <span class="en">Translate code</span><span class="zh" lang="zh-CN">翻译代码</span>
+              </button>
+              <button type="button" class="slip" data-slip="rule">
+                <span class="en">Soften a rule</span><span class="zh" lang="zh-CN">弱化规则</span>
+              </button>
+            </div>
+          </div>
+          <div class="status">
+            <p id="ledger" aria-live="polite"></p>
+            <button type="button" id="restart">
+              <span class="en">Start over</span><span class="zh" lang="zh-CN">重新开始</span>
+            </button>
+          </div>
+          <div id="blocks">
+            <noscript><p class="empty">The demonstration needs JavaScript.</p></noscript>
+          </div>
+        </div>
+        <p class="aside en">
+          This page runs Torres's own code to split the document, find the changed blocks and check
+          them. The Chinese was written in advance, and no model is called.
+        </p>
+        <p class="aside zh" lang="zh-CN">
+          分段、找出改动和检查译文，用的都是 Torres 自己的代码。中文是预先写好的，这里不会调用模型。
+        </p>
+      </section>
+
+      <section class="wide split">
+        <div>
+          <h2>
+            <span class="en">The wording you know stays</span
+            ><span class="zh" lang="zh-CN">熟悉的译文不会变样</span>
+          </h2>
+          <p class="en">
+            For an edited block, the model also gets the old source and the old translation. It
+            changes what the edit changed, and leaves most of the rest as you remember it.
+          </p>
+          <p class="zh" lang="zh-CN">
+            翻译改动过的段落时，模型还会看到旧的原文和旧的译文，因此只改该改的地方，其余大多保持原样。
+          </p>
+        </div>
+        <figure>
+          <dl class="bars">
+            <div style="--part: 0.193">
+              <dt>
+                <span class="en">The English changed by</span
+                ><span class="zh" lang="zh-CN">英文原文的改动</span>
+              </dt>
+              <dd>0.193</dd>
+            </div>
+            <div style="--part: 0.212" class="ours">
+              <dt>
+                <span class="en">The Chinese, given the old translation</span
+                ><span class="zh" lang="zh-CN">参考旧译文后，中文的改动</span>
+              </dt>
+              <dd>0.212</dd>
+            </div>
+            <div style="--part: 0.312">
+              <dt>
+                <span class="en">The Chinese, translated afresh</span
+                ><span class="zh" lang="zh-CN">重新翻译，中文的改动</span>
+              </dt>
+              <dd>0.312</dd>
+            </div>
+          </dl>
+          <figcaption>
+            <span class="en"
+              >Normalized edit distance over about 200 real edits of technical documents, with GPT-6
+              Luna. Lower is closer to the old text.
+              <a href="https://github.com/dravengarden/torres/blob/main/docs/design.md#measurements"
+                >How it was measured</a
+              ></span
+            >
+            <span class="zh" lang="zh-CN"
+              >约 200 处真实技术文档改动的归一化编辑距离，模型为 GPT-6
+              Luna。数值越低，越接近旧文本。
+              <a href="https://github.com/dravengarden/torres/blob/main/docs/design.md#measurements"
+                >测量方法</a
+              ></span
+            >
+          </figcaption>
+        </figure>
+      </section>
+
+      <section class="wide">
+        <h2>
+          <span class="en">What “checked” means</span
+          ><span class="zh" lang="zh-CN">“已检查”是什么意思</span>
+        </h2>
+        <dl class="checks">
+          <div>
+            <dt>
+              <span class="en">Never rewritten</span><span class="zh" lang="zh-CN">从不改写</span>
+            </dt>
+            <dd>
+              <span class="en">Code blocks, math and HTML blocks are copied byte for byte.</span
+              ><span class="zh" lang="zh-CN">代码块、数学公式和 HTML 块逐字节复制。</span>
+            </dd>
+          </div>
+          <div>
+            <dt>
+              <span class="en">Compared with the source</span
+              ><span class="zh" lang="zh-CN">与原文比对</span>
+            </dt>
+            <dd>
+              <span class="en"
+                >Inline code, link targets, numbers, words such as MUST, and the Markdown structure.
+                A block that fails twice is shown as unverified and not stored.</span
+              ><span class="zh" lang="zh-CN"
+                >行内代码、链接地址、数字、MUST 这类规范用词，以及 Markdown
+                结构。两次都没通过的段落会标为“未通过”，不会保存。</span
+              >
+            </dd>
+          </div>
+          <div>
+            <dt><span class="en">Not judged</span><span class="zh" lang="zh-CN">不作判断</span></dt>
+            <dd>
+              <span class="en"
+                >Whether the wording is good. Nobody has read the translation, so the English stays
+                the reference.</span
+              ><span class="zh" lang="zh-CN">译文好不好。没有人工审读，所以仍以英文原文为准。</span>
+            </dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="wide split">
+        <div>
+          <h2>
+            <span class="en">It starts where you are reading</span
+            ><span class="zh" lang="zh-CN">从你正在读的地方开始</span>
+          </h2>
+          <p class="en">
+            Your reader tells Torres what is on the screen. That goes first, then what is near it.
+            Text appears while the model writes, and a finished block waits if showing it would move
+            the line you are on.
+          </p>
+          <p class="zh" lang="zh-CN">
+            阅读器会告诉 Torres
+            屏幕上有什么。先译屏幕上的，再译附近的。模型边写，译文边出现；如果显示译好的段落会让你正在读的那行移位，就先等一等。
+          </p>
+        </div>
+        <div>
+          <h2>
+            <span class="en">It stops at your budget</span
+            ><span class="zh" lang="zh-CN">到预算就停</span>
+          </h2>
+          <p class="en">
+            You set a daily and a monthly limit. A request starts only if its worst case still fits
+            both. In our measurement, 200 blocks cost about 2 US cents with GPT-6 Luna.
+          </p>
+          <p class="zh" lang="zh-CN">
+            你设定每日和每月上限。只有最坏情况下的费用也不超过这两个上限，请求才会发出。 实测用
+            GPT-6 Luna 翻译 200 段约需 2 美分。
+          </p>
+        </div>
+      </section>
+
+      <section class="wide run" id="run">
+        <h2><span class="en">Run Torres</span><span class="zh" lang="zh-CN">运行 Torres</span></h2>
+        <p class="en">
+          You need Node 24 or later. To look around first, start the console with an invented
+          translation. It needs no key and costs nothing:
+        </p>
+        <p class="zh" lang="zh-CN">
+          需要 Node 24 或更高版本。可以先用假译文启动控制台看看，不需要 key，也不花钱：
+        </p>
+        <pre tabindex="0"><code>git clone https://github.com/dravengarden/torres
+cd torres
+npm ci &amp;&amp; npm ci --prefix web &amp;&amp; npm run build --prefix web
+node tests/demo.ts</code></pre>
+        <p class="en">
+          For real translations, put an OpenAI API key in a private file and start a local service.
+          It spends at most 0.50 US dollars a day unless you say otherwise:
+        </p>
+        <p class="zh" lang="zh-CN">
+          要真正翻译，把 OpenAI API key 放进私有文件，再启动本地服务。默认每天最多花 0.50 美元：
+        </p>
+        <pre tabindex="0"><code>node src/dev.ts --key-file ~/.config/torres-openai.key</code></pre>
+        <p class="en">
+          Torres is early. It has no release yet, the API may change, and the prompt and checks are
+          made for English to Simplified Chinese only. The
+          <a href="https://github.com/dravengarden/torres#readme">README</a> explains the HTTP API,
+          the browser client and running it as a service.
+        </p>
+        <p class="zh" lang="zh-CN">
+          Torres 还在早期：没有正式版本，API 可能会变，prompt 和检查只针对英文到简体中文。
+          <a href="https://github.com/dravengarden/torres#readme">README</a> 介绍了 HTTP
+          API、浏览器客户端和服务部署。
+        </p>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wide">
+        <p class="en">
+          Named after Luis de Torres, the interpreter on Columbus's first voyage. Open source under
+          the <a href="https://github.com/dravengarden/torres/blob/main/LICENSE">MIT license</a>.
+        </p>
+        <p class="zh" lang="zh-CN">
+          得名于哥伦布首航的翻译 Luis de Torres。以
+          <a href="https://github.com/dravengarden/torres/blob/main/LICENSE">MIT 许可证</a>开源。
+        </p>
+      </div>
+    </footer>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

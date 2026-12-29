@@ -91,4 +91,4 @@ repositories.
 ## Not done yet
 
 - Other language pairs, which need their own checks and prompt examples
-- Settings and usage routes
+- A settings route

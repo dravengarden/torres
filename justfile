@@ -1,6 +1,6 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-sources := "src tests bench web/src web/vite.config.ts"
+sources := "src tests bench web/src web/vite.config.ts site/*.ts site/index.html site/styles.css"
 
 default:
     @just --list
@@ -22,6 +22,7 @@ lint:
 typecheck:
     tsgo --noEmit -p tsconfig.json
     tsgo --noEmit -p web/tsconfig.json
+    tsgo --noEmit -p site/tsconfig.json
 
 test:
     node --test "tests/*.test.ts"
@@ -33,7 +34,11 @@ build:
 demo: build
     node tests/demo.ts
 
-verify: install format-check lint typecheck test build
+# The website, into site/dist.
+site:
+    web/node_modules/.bin/vite build site
+
+verify: install format-check lint typecheck test build site
 
 # Check the segmenter and validator against every document of some Git repositories.
 corpus-check +repositories:
