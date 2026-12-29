@@ -53,6 +53,8 @@ function text(body: Record<string, unknown>, name: string, max: number): string 
   const value = body[name];
   if (typeof value !== "string" || !value || value.length > max)
     throw new RequestError(400, `${name} must be a string of 1 to ${max} characters`);
+  // The database would store another string, which no erase could match.
+  if (!value.isWellFormed()) throw new RequestError(400, `${name} must be valid Unicode`);
   return value;
 }
 

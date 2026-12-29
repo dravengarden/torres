@@ -287,7 +287,8 @@ export class TranslationService {
 
   /** Forgets an owner's library, in memory and in the store. A reply in progress is
    * still paid for, but only kept for the owner's other documents. Returns false
-   * while a copy may be left on disk; calling again finishes the work. */
+   * while a copy may be left on disk; calling again finishes the work.
+   * A listener must not call it. */
   erase(owner: string, library: string): boolean {
     for (const plan of this.plans.values()) {
       if (plan.owner !== owner || plan.document.library !== library) continue;

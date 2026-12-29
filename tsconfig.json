@@ -1,11 +1,11 @@
 {
   "compilerOptions": {
-    "target": "ES2023",
+    "target": "ES2024",
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "moduleDetection": "force",
     "lib": [
-      "ES2023"
+      "ES2024"
     ],
     "types": ["node"],
     "strict": true,

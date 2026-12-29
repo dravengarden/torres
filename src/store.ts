@@ -3,6 +3,7 @@ import type { UsageDay, UsageRequest } from "./api.ts";
 import type { Usage } from "./provider.ts";
 
 const DAY = 86_400_000;
+const SQLITE_BUSY = 5;
 
 export interface StoredTranslation {
   key: string;
@@ -264,15 +265,21 @@ export class Store {
 
   /** Deletes an owner's documents in a library, and every translation of the owner
    * that no remaining version uses: nothing links those of older versions to a
-   * library. Returns whether the text has also left the write-ahead log. */
+   * library. Returns whether the text has also left the write-ahead log, and false
+   * when another connection holds the database. */
   erase(owner: string, library: string): boolean {
-    this.transaction(() => {
-      this.sql("DELETE FROM documents WHERE owner = ? AND library = ?").run(owner, library);
-      this.sql(
-        `DELETE FROM translations WHERE owner = ?
-           AND NOT EXISTS (SELECT 1 FROM version_units u WHERE u.key = translations.key)`,
-      ).run(owner);
-    });
+    try {
+      this.transaction(() => {
+        this.sql("DELETE FROM documents WHERE owner = ? AND library = ?").run(owner, library);
+        this.sql(
+          `DELETE FROM translations WHERE owner = ?
+             AND NOT EXISTS (SELECT 1 FROM version_units u WHERE u.key = translations.key)`,
+        ).run(owner);
+      });
+    } catch (error) {
+      if ((error as { errcode?: number }).errcode === SQLITE_BUSY) return false;
+      throw error;
+    }
     return Number(this.sql("PRAGMA wal_checkpoint(TRUNCATE)").get()!.busy) === 0;
   }
 

@@ -542,6 +542,12 @@ test("the erase route ends streams and answers 503 while another reader holds th
     assert.equal((await call("/documents?library=repo", "DELETE", "p")).status, 204);
     assert.equal((await call(`/translations/${id}/events`)).status, 200, "another owner's stays");
 
+    const odd = await call("/translations", "POST", "o", document("x", { library: "\ud800" }));
+    assert.equal(odd.status, 400, "a name that the database would change");
+
+    other.exec("BEGIN IMMEDIATE");
+    assert.equal((await call("/documents?library=repo", "DELETE")).status, 503);
+    other.exec("ROLLBACK");
     other.exec("BEGIN");
     other.prepare("SELECT count(*) FROM documents").get();
     assert.equal((await call("/documents?library=repo", "DELETE")).status, 503);
