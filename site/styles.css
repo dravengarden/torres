@@ -155,7 +155,7 @@ nav button:hover {
   padding-block: clamp(1.5rem, 4vw, 3.25rem) 3rem;
 }
 h1 {
-  font-size: clamp(2.25rem, 1.3rem + 4.2vw, 4.125rem);
+  font-size: clamp(1.75rem, 0.55rem + 6.4vw, 4.125rem);
   line-height: 1.02;
   letter-spacing: -0.015em;
 }
@@ -182,9 +182,9 @@ h1 {
 .action:hover {
   background: #fff;
 }
-@media (min-width: 60rem) {
+@media (min-width: 66rem) {
   .opening {
-    grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr);
+    grid-template-columns: minmax(max-content, 1.75fr) minmax(0, 1fr);
     align-items: end;
   }
 }
@@ -449,9 +449,6 @@ footer a {
   .row {
     padding-inline: 1rem;
   }
-  .sheet button {
-    min-height: 2.75rem;
-  }
   .row {
     grid-template-columns: minmax(0, 1fr) auto;
     gap: 0.25rem 1rem;
@@ -468,6 +465,11 @@ footer a {
   }
   .text {
     grid-column: 1 / -1;
+  }
+}
+@media (max-width: 47.99rem), (pointer: coarse) {
+  .sheet button {
+    min-height: 2.75rem;
   }
 }
 @media (prefers-reduced-motion: reduce) {
