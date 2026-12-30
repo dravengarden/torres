@@ -11,28 +11,15 @@ const version = (revision: number, lineage = "main") => ({
 
 /** Register the same contract for any fresh store with an injectable clock. */
 export function storageConformance(factory: (now: () => number) => Storage | Promise<Storage>) {
-  test("wiki provenance follows replacement and chosen terms belong to one library and prompt", async (context) => {
+  test("replacing a translation replaces its wiki digest", async (context) => {
     const store = await factory(Date.now);
     context.after(() => store.close());
-    const s = { owner: "a", library: "b", targetLang: "zh-CN", prompts: "1" };
     const entry = { key: "x", source: "sample", translation: "样本" };
     const from = { provider: "fake", model: "m", effort: "none", promptVersion: 1 };
-    await store.saveTranslation(s.owner, entry, { ...from, wikiDigest: "d" });
+    await store.saveTranslation("a", entry, { ...from, wikiDigest: "d" });
     assert.equal(await store.wikiDigest(entry.key), "d");
-    await store.saveTranslation(s.owner, entry, from);
+    await store.saveTranslation("a", entry, from);
     assert.equal(await store.wikiDigest(entry.key), undefined);
-    const terms = new Map([
-      ["sample", "样本"],
-      ["ordinary", ""],
-    ]);
-    await store.saveTerms(s, terms);
-    for (const key of Object.keys(s))
-      assert.equal((await store.chosenTerms({ ...s, [key]: "other" })).size, 0);
-    const other = { ...s, library: "other" };
-    await store.saveTerms(other, terms);
-    await store.erase(s.owner, s.library);
-    assert.equal((await store.chosenTerms(s)).size, 0);
-    assert.deepEqual(await store.chosenTerms(other), terms);
   });
   test("limits count reservations and unknown attempts and end with the day", async (context) => {
     let now = Date.UTC(2026, 11, 23, 12);

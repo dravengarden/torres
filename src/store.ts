@@ -3,7 +3,6 @@ import type { UsageDay, UsageRequest } from "./api.ts";
 import type { Usage } from "./provider.ts";
 import type {
   Storage,
-  TermScope,
   Attempt,
   StoredTranslation,
   Provenance,
@@ -33,11 +32,6 @@ CREATE TABLE IF NOT EXISTS translation_wikis (
  key TEXT PRIMARY KEY REFERENCES translations(key) ON DELETE CASCADE,
  digest TEXT NOT NULL
 ) STRICT;
-CREATE TABLE IF NOT EXISTS chosen_terms (
- owner TEXT NOT NULL, library TEXT NOT NULL, target TEXT NOT NULL, prompts TEXT NOT NULL,
- term TEXT NOT NULL, translation TEXT NOT NULL,
- PRIMARY KEY(owner,library,target,prompts,term)
-) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS translations_used ON translations (used_at);
 CREATE TABLE IF NOT EXISTS documents (
   id INTEGER PRIMARY KEY,
@@ -155,22 +149,6 @@ export class Store implements Storage {
       | string
       | undefined;
   }
-  async chosenTerms(s: TermScope) {
-    return new Map(
-      this.sql(
-        "SELECT term,translation FROM chosen_terms WHERE owner=? AND library=? AND target=? AND prompts=?",
-      )
-        .all(s.owner, s.library, s.targetLang, s.prompts)
-        .map((row) => [String(row.term), String(row.translation)]),
-    );
-  }
-  async saveTerms(s: TermScope, entries: ReadonlyMap<string, string>) {
-    this.transaction(() => {
-      const insert = this.sql("INSERT OR REPLACE INTO chosen_terms VALUES (?,?,?,?,?,?)");
-      for (const [term, value] of entries)
-        insert.run(s.owner, s.library, s.targetLang, s.prompts, term, value);
-    });
-  }
 
   async saveTranslation(owner: string, entry: StoredTranslation, from: Provenance) {
     const now = this.now();
@@ -282,7 +260,6 @@ export class Store implements Storage {
   async erase(owner: string, library: string): Promise<boolean> {
     try {
       this.transaction(() => {
-        this.sql("DELETE FROM chosen_terms WHERE owner=? AND library=?").run(owner, library);
         this.sql("DELETE FROM documents WHERE owner = ? AND library = ?").run(owner, library);
         this.sql(
           `DELETE FROM translations WHERE owner = ?

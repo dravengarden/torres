@@ -1,14 +1,5 @@
 import { createHash } from "node:crypto";
-import {
-  candidates,
-  choices,
-  needsTerms,
-  termHints,
-  termPrompt,
-  type Settlement,
-  TERM_PROMPT_VERSION,
-} from "./terms.ts";
-import type { Wiki } from "./wiki.ts";
+import { type Wiki, wikiOverflow } from "./wiki.ts";
 import { alignEdits } from "./align.ts";
 import type { DegradedReason, ServiceEvent, ServiceUsage, Submission, UnitState } from "./api.ts";
 import { type GlossaryEntry, translationKey } from "./key.ts";
@@ -44,7 +35,6 @@ export interface Profile {
   prompts?: Wording;
   wiki?: Wiki;
   promptCache?: "30m" | "off";
-  newTerms?: "first" | "off";
   /** A stream has reader-scoped demand, including prefetch. */
   stream?: boolean;
 }
@@ -86,7 +76,6 @@ interface Plan {
   readers: Map<string, Focus>;
   listeners: Map<(event: ServiceEvent) => void, { erased: () => void; storageFailed: () => void }>;
   cacheKey?: string;
-  terms?: Settlement;
   dispatched: boolean;
   idle: boolean;
   usedAt: number;
@@ -129,7 +118,6 @@ export class TranslationService {
   private readonly running = new Set<Promise<unknown>>();
   private readonly claimed = new Map<Work, number>();
   private readonly preparing = new Set<Account>();
-  private readonly settling = new Set<string>();
   private readonly warming = new Set<string>();
   private readonly warmUntil = new Map<string, number>();
   private writes = Promise.resolve();
@@ -218,7 +206,7 @@ export class TranslationService {
           profile.glossary,
           SEGMENTER_VERSION,
           ...(profile.prompts ? [profile.prompts] : []),
-          ...(profile.stream ? [profile.wiki?.digest, profile.newTerms, profile.promptCache] : []),
+          ...(profile.stream ? [profile.wiki?.digest, profile.promptCache] : []),
         ]),
       )
       .digest("hex")
@@ -295,20 +283,6 @@ export class TranslationService {
         plan.cacheKey = createHash("sha256")
           .update(JSON.stringify([profile.account, profile.model, prefix]))
           .digest("hex");
-    }
-    if (profile.newTerms === "first") {
-      const scope = {
-        owner,
-        library: input.library,
-        targetLang: profile.targetLang,
-        prompts: createHash("sha256")
-          .update(JSON.stringify([profile.styleRevision, profile.prompts, TERM_PROMPT_VERSION]))
-          .digest("hex"),
-      };
-      const chosen = await this.store.chosenTerms(scope).catch(() => undefined);
-      const missing = work.filter((w) => w.state.status === "waiting").map((w) => w.unit.source);
-      if (chosen)
-        plan.terms = { scope, chosen, pending: candidates(missing, profile.wiki, chosen) };
     }
     this.plans.set(id, plan);
     this.account(profile);
@@ -558,11 +532,9 @@ export class TranslationService {
     for (const plan of this.plans.values()) {
       if (plan.profile.account !== name) continue;
       if (plan.cacheKey && this.warming.has(plan.cacheKey)) continue;
-      const busy = plan.terms && this.settling.has(JSON.stringify(plan.terms.scope));
       const wanted = plan.work.flatMap((work, index) => {
         const priority = work.state.status === "waiting" ? this.priority(plan, index) : undefined;
-        if (priority === undefined || (busy && this.needsTerms(plan, work))) return [];
-        return [{ work, priority }];
+        return priority === undefined ? [] : [{ work, priority }];
       });
       if (!wanted.length) continue;
       const priority = Math.min(...wanted.map((item) => item.priority));
@@ -579,8 +551,6 @@ export class TranslationService {
       if (batch[0]?.retry === "alone") break;
       if (batch.length && work.retry !== batch[0]!.retry) continue;
       if (keys.has(work.unit.key)) continue;
-      if (batch.length && this.needsTerms(plan, batch[0]!) !== this.needsTerms(plan, work))
-        continue;
       const size = estimateTokens(work.unit.source);
       const [maxTokens, maxUnits] = first
         ? [FIRST_TOKENS, background ? BATCH_UNITS : FIRST_UNITS]
@@ -592,94 +562,6 @@ export class TranslationService {
       tokens += size;
     }
     return { plan, work: batch, background };
-  }
-
-  private needsTerms(plan: Plan, work: Work) {
-    return !!plan.terms && needsTerms(work.unit.source, plan.terms.pending);
-  }
-
-  private startTerms(plan: Plan, terms: Settlement, account: Account) {
-    const key = JSON.stringify(terms.scope);
-    this.settling.add(key);
-    account.running++;
-    let deferred = false;
-    const task = this.choose(plan, terms)
-      .catch(() => new Map<string, string>())
-      .then((result) =>
-        this.ordered(async () => {
-          if (result === undefined) {
-            deferred = true;
-            return;
-          }
-          if (this.plans.get(plan.id) !== plan) return;
-          if (result.size) await this.store.saveTerms(terms.scope, result);
-          for (const other of this.plans.values()) {
-            const state = other.terms;
-            if (!state || JSON.stringify(state.scope) !== key) continue;
-            for (const [term, value] of result) state.chosen.set(term, value);
-            state.pending = state.pending.filter((c) => !result.has(c.term));
-          }
-        }),
-      )
-      .catch(() => {})
-      .finally(() => {
-        if (!deferred) terms.pending = [];
-        this.settling.delete(key);
-        account.running--;
-        this.schedule();
-      });
-    this.track(task);
-    this.schedule();
-  }
-
-  private async choose(plan: Plan, terms: Settlement) {
-    const { profile, owner } = plan;
-    const { price, model, effort, provider, account, limits, targetLang } = profile;
-    const request = termPrompt(
-      terms.pending,
-      targetLang,
-      profile.wiki,
-      profile.prompts?.translation,
-    );
-    const prompt = estimateTokens(request.instructions + request.input) + 60;
-    const reservedUsd =
-      (prompt * Math.max(price.input, price.cacheWrite) + request.maxOutputTokens * price.output) /
-      1e6;
-    const empty = new Map<string, string>();
-    const id = await this.store.startAttempt(
-      { owner, account, model, units: 0, reservedUsd },
-      limits,
-    );
-    if (this.closed || this.plans.get(plan.id) !== plan || !plan.readers.size) {
-      if (id !== null) await this.store.abandonAttempt(id, false);
-      // No provider call. A future reader of this plan can still settle these terms.
-      return undefined;
-    }
-    if (id === null) return empty;
-    let text = "";
-    let started = true,
-      settled = false;
-    try {
-      for await (const event of provider.stream({ model, effort, ...request })) {
-        if (event.type === "delta") {
-          text += event.text;
-          continue;
-        }
-        if (event.usage) {
-          await this.store.settleAttempt(id, event.usage, costUsd(event.usage, price));
-          settled = true;
-        }
-        return event.truncated
-          ? empty
-          : choices(text, terms.pending, targetLang, profile.wiki, profile.prompts?.translation);
-      }
-      return empty;
-    } catch (error) {
-      if (error instanceof ProviderError) started = error.started;
-      return empty;
-    } finally {
-      if (!settled) await this.store.abandonAttempt(id, started);
-    }
   }
 
   private schedule() {
@@ -696,10 +578,6 @@ export class TranslationService {
         // A reader who arrives should find a free slot.
         const slots = next.background && concurrency > 1 ? concurrency - 1 : concurrency;
         if (account.running >= slots) continue;
-        if (next.plan.terms && this.needsTerms(next.plan, next.work[0]!)) {
-          this.startTerms(next.plan, next.plan.terms, account);
-          continue;
-        }
         this.dispatch(next.plan, next.work, account);
       }
     }
@@ -826,14 +704,10 @@ export class TranslationService {
         ...(work.previous && !work.retry ? { previous: work.previous } : {}),
       };
     });
-    const hints = termHints(
-      units.map((u) => u.source),
-      profile.wiki,
-      plan.terms,
-    );
+    const overflow = wikiOverflow(profile.wiki, units);
     const prompt =
       estimateTokens(instructions(profile)) +
-      estimateTokens(hints) +
+      estimateTokens(overflow) +
       units.reduce((sum, unit) => sum + 60 + estimateTokens(JSON.stringify(unit)) * 2, 0);
     const { price } = profile;
     const reservedUsd =
@@ -937,7 +811,7 @@ export class TranslationService {
       const rejected: string[] = [];
       try {
         for await (const event of translateBatch(profile, profile, units, {
-          hints,
+          overflow,
           firstText,
           ...(cacheKey ? { cachePrefix: "30m" as const } : {}),
         })) {

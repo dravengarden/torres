@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { GlossaryEntry } from "./key.ts";
+import { type GlossaryEntry, matchingGlossary } from "./key.ts";
 import { estimateTokens, parseFragment } from "./segment.ts";
 
 export interface Wiki {
@@ -142,5 +142,12 @@ export function parseWiki(text: string, target: string): Wiki {
   return { prefix, digest, terms, overflow: terms.slice(count) };
 }
 
-export const termLine = (e: GlossaryEntry) =>
+const termLine = (e: GlossaryEntry) =>
   `- ${e.term} → ${e.translation}${e.note ? " (" + e.note + ")" : ""}`;
+
+/** Only matching terms outside the cached prefix precede the numbered blocks. */
+export function wikiOverflow(wiki: Wiki | undefined, units: readonly { source: string }[]): string {
+  if (!wiki?.overflow.length) return "";
+  const matches = matchingGlossary(units.map((unit) => unit.source).join("\n"), wiki.overflow);
+  return matches.length ? ["Wiki terms", ...matches.map(termLine), ""].join("\n") : "";
+}

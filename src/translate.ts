@@ -39,8 +39,8 @@ export async function* translateBatch(
     signal,
     cachePrefix,
     firstText,
-    hints = "",
-  }: { signal?: AbortSignal; cachePrefix?: "30m"; firstText?: () => void; hints?: string } = {},
+    overflow = "",
+  }: { signal?: AbortSignal; cachePrefix?: "30m"; firstText?: () => void; overflow?: string } = {},
 ): AsyncGenerator<BatchEvent> {
   const code = randomBytes(3).toString("hex");
   const reader = new ReplyReader(code, units.length);
@@ -71,7 +71,7 @@ export async function* translateBatch(
     effort: route.effort,
     instructions: instructions(style),
     ...(cachePrefix ? { cachePrefix } : {}),
-    input: hints + requestInput(code, units),
+    input: overflow + requestInput(code, units),
     maxOutputTokens: outputCap(units, route.effort),
     signal: signal ? AbortSignal.any([signal, tail.signal]) : tail.signal,
   });

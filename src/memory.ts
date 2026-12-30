@@ -2,7 +2,6 @@ import type { UsageDay, UsageRequest } from "./api.ts";
 import type { Usage } from "./provider.ts";
 import type {
   Storage,
-  TermScope,
   Attempt,
   StoredTranslation,
   Provenance,
@@ -26,7 +25,6 @@ export class MemoryStore implements Storage {
     string,
     { document: DocumentIdentity; opened: number; versions: Version[] }
   >();
-  private readonly terms = new Map<string, Map<string, string>>();
   private order = 0;
   private readonly requests: Request[] = [];
 
@@ -36,7 +34,6 @@ export class MemoryStore implements Storage {
 
   async close() {
     this.docs.clear();
-    this.terms.clear();
     this.texts.clear();
     this.requests.length = 0;
   }
@@ -56,18 +53,7 @@ export class MemoryStore implements Storage {
   async wikiDigest(key: string) {
     return this.texts.get(key)?.from.wikiDigest;
   }
-  private scope(s: TermScope) {
-    return JSON.stringify([s.owner, s.library, s.targetLang, s.prompts]);
-  }
-  async chosenTerms(s: TermScope) {
-    return new Map(this.terms.get(this.scope(s)));
-  }
-  async saveTerms(s: TermScope, entries: ReadonlyMap<string, string>) {
-    const id = this.scope(s);
-    const terms = this.terms.get(id) ?? new Map<string, string>();
-    for (const [term, value] of entries) terms.set(term, value);
-    this.terms.set(id, terms);
-  }
+
   async saveTranslation(owner: string, entry: StoredTranslation, from: Provenance) {
     this.texts.set(entry.key, { ...entry, owner, used: this.now(), from: { ...from } });
   }
@@ -128,10 +114,6 @@ export class MemoryStore implements Storage {
   }
 
   async erase(owner: string, library: string) {
-    for (const key of this.terms.keys()) {
-      const [o, l] = JSON.parse(key);
-      if (o === owner && l === library) this.terms.delete(key);
-    }
     for (const [id, { document: d }] of this.docs)
       if (d.owner === owner && d.library === library) this.docs.delete(id);
     for (const t of this.orphans()) if (t.owner === owner) this.texts.delete(t.key);
@@ -229,12 +211,7 @@ export class MemoryStore implements Storage {
 
   private bytes() {
     return new TextEncoder().encode(
-      JSON.stringify([
-        [...this.docs.values()],
-        [...this.texts.values()],
-        this.requests,
-        [...this.terms].map(([id, t]) => [id, [...t]]),
-      ]),
+      JSON.stringify([[...this.docs.values()], [...this.texts.values()], this.requests]),
     ).length;
   }
 

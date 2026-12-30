@@ -120,7 +120,7 @@ or integer `revision` to reuse translations across wording edits, and change it 
 the old wording would produce unsuitable translations. Default prompts keep the
 existing keys.
 
-## Wiki and new terms
+## Wiki and prompt cache
 
 ```ts
 const stream = torres.openStream({
@@ -128,13 +128,13 @@ const stream = torres.openStream({
   target: "zh-CN",
   wiki: await readFile("wiki.md", "utf8"),
   promptCache: "30m",
-  newTerms: "first",
 });
 ```
 
-All three extra options are optional. A wiki belongs to the stream for its lifetime.
-Open a new stream to use an edit. The two fields are required and the target must
-match. Each of these four sections may occur once, in any order.
+Both `wiki` and `promptCache` are optional. Add new terms to the wiki before
+translating. A stream keeps the wiki it opened with. Open a new stream to use
+an edit. Both front matter fields are required and the target must match.
+Each of the four sections may occur once, in any order.
 
 ````markdown
 ---
@@ -164,19 +164,6 @@ Use `retranslate()` to apply new style or examples to existing translations.
 `promptCache` defaults to `"30m"`. Set it to `"off"` to skip the explicit provider
 cache hint and cold start sequencing. `"12h"` is untested and rejected. Provider
 caching is independent of the local translation memory.
-
-`newTerms` defaults to `"off"` because errors in meaning are still being checked.
-With `"first"`, one extra paid request can choose usual translations for up to 128
-terms. A word or two-word phrase must stand alone in at least three missing
-blocks. Regular plurals share a choice with the singular. The model sees up to
-three examples and lists only concepts that need a consistent translation.
-Custom translation wording takes precedence over the default English term rule.
-
-Blocks without candidates can proceed. A failure or refused reservation skips
-the step. Choices can vary with the sense of a sentence and never override wiki
-terms. After a normal reply the SDK remembers omitted and invalid rows without
-sending hints for them. Decisions persist across edits within the same owner,
-library, target and prompts. Erasing the library removes them.
 
 ## Scope
 

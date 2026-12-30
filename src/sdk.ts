@@ -30,7 +30,6 @@ export interface StreamOptions {
   target: string;
   owner?: string;
   wiki?: string;
-  newTerms?: "off" | "first";
   promptCache?: "off" | "30m";
   prompts?: Wording & { revision?: string | number };
 }
@@ -227,19 +226,17 @@ export function createTorres(config: TorresOptions): Torres {
   return {
     openStream(input) {
       ensureOpen();
-      options(input, ["owner", "library", "target", "prompts", "wiki", "newTerms", "promptCache"]);
+      options(input, ["owner", "library", "target", "prompts", "wiki", "promptCache"]);
       const { owner = "default", library, target } = input;
       text(owner, "owner");
       text(library, "library");
       text(target, "target");
-      const { newTerms = "off", promptCache = "30m" } = input;
-      check(newTerms === "off" || newTerms === "first", "Invalid newTerms");
+      const { promptCache = "30m" } = input;
       check(promptCache === "off" || promptCache === "30m", "Invalid promptCache");
       const profile: Profile = {
         ...base,
         targetLang: target,
         ...wording(input.prompts),
-        newTerms,
         promptCache,
       };
       if (input.wiki !== undefined) {
