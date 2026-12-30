@@ -13,7 +13,13 @@ export interface PromptUnit {
   previous?: { source: string; translation: string };
 }
 
+export interface Wording {
+  system?: string;
+  translation?: string;
+}
+
 export interface Style {
+  prompts?: Wording;
   targetLang: string;
   notes: string;
   glossary: readonly GlossaryEntry[];
@@ -29,7 +35,7 @@ export function instructions(style: Style): string {
     .toSorted((a, b) => (a.term < b.term ? -1 : 1))
     .map((entry) => `- ${entry.term} → ${entry.translation}`);
   return [
-    `Translate technical documentation from English to ${language}.`,
+    style.prompts?.system ?? `Translate technical documentation from English to ${language}.`,
     "",
     "Input format",
     "- Every line that starts with << is a marker. A marker holds a code that is unique to this request.",
@@ -43,14 +49,18 @@ export function instructions(style: Style): string {
     "- After the last block, write <<code end>>. Write nothing else.",
     "",
     "Rules",
-    "- Copy exactly: code spans with their backticks, URLs and link targets, identifiers, file names and HTML tags. Put backticks only where the source has them.",
-    "- Write every number with the same digits as the source: Phase 1 is 阶段 1, not 第一阶段.",
-    "- Keep these words in English when the source has them in capitals, and translate them otherwise: MUST, MUST NOT, REQUIRED, SHALL, SHALL NOT, SHOULD, SHOULD NOT, RECOMMENDED, NOT RECOMMENDED, MAY, OPTIONAL.",
-    "- Keep Markdown emphasis, links and line breaks. Add no headings, list markers or notes.",
-    "- Translate the whole meaning, including every condition, exception and negation. Do not summarize.",
-    "- Write natural, concise technical prose. Put a space between Chinese and Latin text.",
-    "- Keep product names and terms that engineers normally say in English, such as commit, worktree, token and API.",
-    "- When an earlier version is given, change its translation only where the source changed, and keep its wording elsewhere. The new source always decides the meaning.",
+    ...(style.prompts?.translation === undefined
+      ? [
+          "- Copy exactly: code spans with their backticks, URLs and link targets, identifiers, file names and HTML tags. Put backticks only where the source has them.",
+          "- Write every number with the same digits as the source: Phase 1 is 阶段 1, not 第一阶段.",
+          "- Keep these words in English when the source has them in capitals, and translate them otherwise: MUST, MUST NOT, REQUIRED, SHALL, SHALL NOT, SHOULD, SHOULD NOT, RECOMMENDED, NOT RECOMMENDED, MAY, OPTIONAL.",
+          "- Keep Markdown emphasis, links and line breaks. Add no headings, list markers or notes.",
+          "- Translate the whole meaning, including every condition, exception and negation. Do not summarize.",
+          "- Write natural, concise technical prose. Put a space between Chinese and Latin text.",
+          "- Keep product names and terms that engineers normally say in English, such as commit, worktree, token and API.",
+          "- When an earlier version is given, change its translation only where the source changed, and keep its wording elsewhere. The new source always decides the meaning.",
+        ]
+      : [style.prompts.translation]),
     ...(style.notes ? ["", "Style", style.notes] : []),
     ...(glossary.length ? ["", "Glossary", ...glossary] : []),
   ].join("\n");
@@ -103,6 +113,7 @@ export class ReplyReader {
   private text = "";
   private readonly seen = new Set<number>();
   ended = false;
+  trailing = 0;
 
   constructor(code: string, count: number) {
     this.code = code;
@@ -111,6 +122,10 @@ export class ReplyReader {
 
   push(chunk: string): ReplyEvent[] {
     const events: ReplyEvent[] = [];
+    if (this.ended) {
+      this.trailing += chunk.length;
+      return events;
+    }
     this.buffer += chunk;
     for (;;) {
       if (this.ended) return events;
@@ -120,6 +135,8 @@ export class ReplyReader {
       this.buffer = this.buffer.slice(match.index + match[0].length);
       this.close(events);
       if (match[1] === "end") {
+        this.trailing = this.buffer.length + match[0].length - this.code.length - "<< end>>".length;
+        this.buffer = "";
         this.ended = true;
         events.push({ type: "end" });
       } else {

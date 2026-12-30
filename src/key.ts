@@ -35,7 +35,7 @@ export function translationKey(input: {
   unit: Unit;
   targetLang: string;
   glossary: readonly GlossaryEntry[];
-  styleRevision: number;
+  styleRevision: number | string;
 }): string {
   // A JSON array cannot be forged by text that contains a separator.
   const identity = JSON.stringify([

@@ -8,54 +8,23 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { ServiceEvent, Submission } from "../src/api.ts";
 import { createHandler } from "../src/http.ts";
-import { type ModelRequest, type Provider, ProviderError, type Usage } from "../src/provider.ts";
+import { type Provider, ProviderError } from "../src/provider.ts";
 import { type Profile, TranslationService } from "../src/service.ts";
 import { sseJson } from "../src/sse.ts";
 import { MemoryStore } from "../src/memory.ts";
 import { Store } from "../src/store.ts";
+
+import { fakeProvider, sentTo } from "./fake.ts";
 
 interface StreamEvent {
   units: { translation: string }[];
   unit?: { index: number; status: string };
   degraded: string | null;
 }
-const USAGE: Usage = { input: 100, cachedInput: 0, cacheWrite: 0, output: 50, reasoning: 0 };
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 async function settle() {
   for (let i = 0; i < 20; i++) await tick();
 }
-
-/** Answers each block with "译：" and its source, once released. */
-function fakeProvider(options: { hold?: boolean; edit?: (source: string) => string } = {}) {
-  const requests: ModelRequest[] = [];
-  const waiting: (() => void)[] = [];
-  const failures: ProviderError[] = [];
-  const provider: Provider = {
-    id: "fake",
-    enforcesOutputCap: true,
-    async *stream(request) {
-      requests.push(request);
-      if (options.hold) await new Promise<void>((resolve) => waiting.push(resolve));
-      const failure = failures.shift();
-      if (failure) throw failure;
-      const code = /<<(\w+) 1>>/.exec(request.input)![1]!;
-      for (const [index, source] of blocksOf(request)) {
-        yield { type: "delta", text: `<<${code} ${index}>>\n译：` };
-        yield { type: "delta", text: `${options.edit?.(source) ?? source}\n` };
-      }
-      yield { type: "delta", text: `<<${code} end>>` };
-      yield { type: "done", truncated: false, usage: USAGE };
-    },
-  };
-  return { provider, requests, failures, release: () => waiting.shift()?.() };
-}
-function blocksOf(request: ModelRequest): [string, string][] {
-  const code = /<<(\w+) 1>>/.exec(request.input)![1]!;
-  const block = new RegExp(`<<${code} (\\d+)>>\\n([\\s\\S]*?)(?=\\n<<${code} |$)`, "g");
-  return [...request.input.matchAll(block)].map((match) => [match[1]!, match[2]!]);
-}
-const sentTo = (requests: readonly ModelRequest[]) =>
-  requests.map((request) => blocksOf(request).map(([, source]) => source));
 
 const profile = (provider: Provider, over: Partial<Profile> = {}): Profile => ({
   account: "key-1",

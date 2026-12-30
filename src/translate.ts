@@ -53,33 +53,68 @@ export async function* translateBatch(
       ? { type: "unverified", id: unit.id, translation, reason }
       : { type: "verified", id: unit.id, translation };
   };
-  for await (const event of route.provider.stream({
+  const tail = new AbortController();
+  const stream = route.provider.stream({
     model: route.model,
     effort: route.effort,
     instructions: instructions(style),
     input: requestInput(code, units),
     maxOutputTokens: outputCap(units, route.effort),
-    ...(signal ? { signal } : {}),
-  })) {
-    if (event.type === "delta") {
-      for (const reply of reader.push(event.text)) {
+    signal: signal ? AbortSignal.any([signal, tail.signal]) : tail.signal,
+  });
+  const iterator = stream[Symbol.asyncIterator]();
+  const timeout = Promise.withResolvers<null>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stop = () => {
+    timeout.resolve(null);
+    tail.abort();
+  };
+  let usage: Usage | null = null;
+  let truncated = false;
+  try {
+    while (!tail.signal.aborted) {
+      const next = iterator.next();
+      const item = reader.ended ? await Promise.race([next, timeout.promise]) : await next;
+      if (!item || item.done || tail.signal.aborted) break;
+      const event = item.value;
+      if (event.type === "done") {
+        usage = event.usage;
+        truncated = event.truncated;
+        if (!truncated)
+          for (const reply of reader.finish()) {
+            if (reply.type === "block") yield settle(reply.index, reply.text);
+          }
+        break;
+      }
+      const replies = reader.push(event.text);
+      if (reader.ended) {
+        if (reader.trailing > 256) stop();
+        else timer ??= setTimeout(stop, 5000);
+      }
+      for (const reply of replies) {
         if (reply.type === "delta")
           yield { type: "delta", id: units[reply.index]!.id, text: reply.text };
         else if (reply.type === "block") yield settle(reply.index, reply.text);
       }
-    } else {
-      if (!event.truncated)
-        for (const reply of reader.finish()) {
-          if (reply.type === "block") yield settle(reply.index, reply.text);
-        }
-      yield { type: "usage", usage: event.usage };
-      for (const index of open)
-        yield {
-          type: "unverified",
-          id: units[index]!.id,
-          translation: null,
-          reason: event.truncated ? "the reply was cut off" : "missing from the reply",
-        };
     }
+  } catch (error) {
+    if (!tail.signal.aborted) throw error;
+  } finally {
+    clearTimeout(timer);
+    // A provider can ignore abort or throw from its cleanup. Neither may hold
+    // up accepted blocks or turn our own cutoff into a provider failure.
+    if (tail.signal.aborted)
+      void Promise.resolve()
+        .then(() => iterator.return?.())
+        .catch(() => {});
+    else await iterator.return?.();
   }
+  yield { type: "usage", usage };
+  for (const index of open)
+    yield {
+      type: "unverified",
+      id: units[index]!.id,
+      translation: null,
+      reason: truncated ? "the reply was cut off" : "missing from the reply",
+    };
 }

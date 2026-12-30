@@ -1,6 +1,6 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-sources := "src tests bench web/src web/vite.config.ts site/*.ts site/index.html site/styles.css"
+sources := "src tests examples bench web/src web/vite.config.ts site/*.ts site/index.html site/styles.css"
 
 default:
     @just --list

@@ -50,7 +50,7 @@ export function fields(value: unknown, at: string, names: readonly string[]): Fi
   return value as Fields;
 }
 
-function amounts<Name extends string>(
+export function amounts<Name extends string>(
   value: unknown,
   at: string,
   names: readonly Name[],

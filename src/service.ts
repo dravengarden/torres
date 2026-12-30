@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { alignEdits } from "./align.ts";
 import type { DegradedReason, ServiceEvent, ServiceUsage, Submission, UnitState } from "./api.ts";
 import { type GlossaryEntry, translationKey } from "./key.ts";
-import { instructions, PROMPT_VERSION } from "./prompt.ts";
+import { instructions, PROMPT_VERSION, type Wording } from "./prompt.ts";
 import { keywordsChanged } from "./protected.ts";
 import {
   costUsd,
@@ -30,7 +30,10 @@ export interface Profile {
   targetLang: string;
   notes: string;
   glossary: readonly GlossaryEntry[];
-  styleRevision: number;
+  styleRevision: number | string;
+  prompts?: Wording;
+  /** A stream has reader-scoped demand, including prefetch. */
+  stream?: boolean;
 }
 
 export interface PlanUnit extends Unit {
@@ -46,6 +49,7 @@ export interface Snapshot {
 }
 
 interface Focus {
+  mode: Submission["mode"];
   seq: number;
   visible: ReadonlySet<number>;
   nearby: ReadonlySet<number>;
@@ -67,8 +71,7 @@ interface Plan {
   revision: number;
   work: Work[];
   readers: Map<string, Focus>;
-  /** What to call for each event, and when the plan is erased. */
-  listeners: Map<(event: ServiceEvent) => void, () => void>;
+  listeners: Map<(event: ServiceEvent) => void, { erased: () => void; storageFailed: () => void }>;
   dispatched: boolean;
   idle: boolean;
   usedAt: number;
@@ -146,6 +149,31 @@ export class TranslationService {
     return this.track(task);
   }
 
+  private units(owner: string, profile: Profile, input: Submission): PlanUnit[] {
+    return segment(input.source, {
+      frontmatter: input.frontmatter ?? true,
+    }).map((unit) => ({
+      ...unit,
+      key: translationKey({
+        owner,
+        unit,
+        targetLang: profile.targetLang,
+        glossary: profile.glossary,
+        styleRevision: profile.styleRevision,
+      }),
+    }));
+  }
+
+  /** Cache only. No version, plan or scheduling side effects. */
+  lookup(owner: string, profile: Profile, input: Submission) {
+    if (this.closed) return Promise.reject(new Error("Service closed"));
+    return this.ordered(async () => {
+      const plan = this.units(owner, profile, input);
+      const stored = await this.store.translations(plan.map((unit) => unit.key));
+      return { plan, stored };
+    });
+  }
+
   /** The same submission always joins the same plan, so repeating it after a
    * lost response neither restarts nor pays for anything twice. */
   submit(owner: string, profile: Profile, input: Submission) {
@@ -172,6 +200,7 @@ export class TranslationService {
           profile.styleRevision,
           profile.glossary,
           SEGMENTER_VERSION,
+          ...(profile.prompts ? [profile.prompts] : []),
         ]),
       )
       .digest("hex")
@@ -186,23 +215,14 @@ export class TranslationService {
       return { ...this.snapshot(known), plan: known.work.map((work) => work.unit) };
     }
     const started = this.now();
-    const units: PlanUnit[] = segment(input.source, {
-      frontmatter: input.frontmatter ?? true,
-    }).map((unit) => ({
-      ...unit,
-      key: translationKey({
-        owner,
-        unit,
-        targetLang: profile.targetLang,
-        glossary: profile.glossary,
-        styleRevision: profile.styleRevision,
-      }),
-    }));
+    const units = this.units(owner, profile, input);
     const document = {
       owner,
       library: input.library,
       path: input.path,
-      targetLang: profile.targetLang,
+      targetLang: profile.prompts
+        ? JSON.stringify([profile.targetLang, profile.styleRevision])
+        : profile.targetLang,
     };
     const version = { lineage: input.lineage, revision: input.revision, digest, units };
     const base = await this.store.baseFor(document, version);
@@ -279,12 +299,14 @@ export class TranslationService {
     id: string,
     listener: (event: ServiceEvent) => void,
     erased: () => void = () => {},
-  ): { snapshot: Snapshot; unsubscribe: () => void } | undefined {
+    storageFailed: () => void = () => {},
+  ): { snapshot: Snapshot; current: () => Snapshot; unsubscribe: () => void } | undefined {
     const plan = this.find(owner, id);
     if (!plan) return undefined;
-    plan.listeners.set(listener, erased);
+    plan.listeners.set(listener, { erased, storageFailed });
     return {
       snapshot: this.snapshot(plan),
+      current: () => this.snapshot(plan),
       unsubscribe: () => plan.listeners.delete(listener),
     };
   }
@@ -294,13 +316,19 @@ export class TranslationService {
     owner: string,
     id: string,
     reader: string,
-    focus: { seq: number; visible: readonly number[]; nearby: readonly number[] },
+    focus: {
+      mode?: Submission["mode"];
+      seq: number;
+      visible: readonly number[];
+      nearby: readonly number[];
+    },
   ): boolean {
     const plan = this.find(owner, id);
     if (!plan) return false;
     const current = plan.readers.get(reader);
     if (current && focus.seq <= current.seq) return true;
     plan.readers.set(reader, {
+      mode: focus.mode ?? plan.mode,
       seq: focus.seq,
       visible: new Set(focus.visible),
       nearby: new Set(focus.nearby),
@@ -312,7 +340,9 @@ export class TranslationService {
   }
 
   leave(owner: string, id: string, reader: string) {
-    this.find(owner, id)?.readers.delete(reader);
+    const plan = this.find(owner, id);
+    plan?.readers.delete(reader);
+    if (plan?.profile.stream && this.wake && !plan.readers.size) this.wakeLater();
   }
 
   /** Forgets an owner's library, in memory and in the store. A reply in progress is
@@ -332,7 +362,7 @@ export class TranslationService {
         for (const member of members) if (member.plan === plan) members.delete(member);
         if (!members.size) this.flights.delete(key);
       }
-      for (const erased of plan.listeners.values()) erased();
+      for (const { erased } of plan.listeners.values()) erased();
     }
     for (const [key, entry] of this.rejected) if (entry.owner === owner) this.rejected.delete(key);
     return this.store.erase(owner, library);
@@ -410,6 +440,11 @@ export class TranslationService {
     };
   }
 
+  // Storage errors are local to the caller. They are not new wire events.
+  private storageFailed(plan: Plan) {
+    for (const listener of plan.listeners.values()) listener.storageFailed();
+  }
+
   private emit(plan: Plan, event: ServiceEvent) {
     for (const listener of plan.listeners.keys()) listener(event);
   }
@@ -464,12 +499,17 @@ export class TranslationService {
 
   /** 0 on a screen, 1 near one, 2 the rest of an open document, 3 prefetch. */
   private priority(plan: Plan, index: number): number | undefined {
-    let nearby = false;
+    let nearby = false,
+      progressive = false,
+      prefetch = false;
     for (const focus of plan.readers.values()) {
       if (focus.visible.has(index)) return 0;
       nearby ||= focus.nearby.has(index);
+      progressive ||= focus.mode === "progressive";
+      prefetch ||= focus.mode === "prefetch";
     }
     if (nearby) return 1;
+    if (plan.profile.stream) return progressive ? 2 : prefetch ? 3 : undefined;
     if (plan.mode === "prefetch") return 3;
     return plan.mode === "progressive" && plan.readers.size ? 2 : undefined;
   }
@@ -550,7 +590,8 @@ export class TranslationService {
       },
       Math.min(...times) - now + 1,
     );
-    this.wake.unref();
+    if (![...this.plans.values()].some((plan) => plan.profile.stream && plan.readers.size))
+      this.wake.unref();
   }
 
   private reportIdle(plan: Plan) {
@@ -581,8 +622,10 @@ export class TranslationService {
             this.plans.get(plan.id) === plan &&
             this.claimed.get(work) === work.state.generation &&
             work.state.status === "waiting"
-          )
+          ) {
             this.update(plan, work, { status: "failed", reason: "storage error" });
+            this.storageFailed(plan);
+          }
       })
       .finally(() => {
         for (const work of batch) this.claimed.delete(work);
@@ -595,7 +638,13 @@ export class TranslationService {
   private async prepare(plan: Plan, batch: readonly Work[], account: Account) {
     const { profile } = plan;
     const flightKey = (work: Work) =>
-      JSON.stringify([profile.account, profile.model, profile.effort, work.unit.key]);
+      JSON.stringify([
+        profile.account,
+        profile.model,
+        profile.effort,
+        work.unit.key,
+        profile.prompts,
+      ]);
     const own: Work[] = [];
     // Join before reading the cache. An existing flight can finish during the read.
     const pending: Work[] = [];
@@ -614,8 +663,11 @@ export class TranslationService {
     }
     if (!pending.length) return;
     const stored = await this.store.translations(pending.filter(fresh).map((w) => w.unit.key));
+    const withdrawn = (work: Work) =>
+      profile.stream && this.priority(plan, work.unit.index) === undefined;
     if (this.closed || this.plans.get(plan.id) !== plan) return;
     for (const work of pending) {
+      if (withdrawn(work)) continue;
       const translation = fresh(work) ? stored.get(work.unit.key) : undefined;
       const rejection = fresh(work) ? this.rejected.get(flightKey(work)) : undefined;
       if (translation !== undefined) this.update(plan, work, { status: "verified", translation });
@@ -641,6 +693,7 @@ export class TranslationService {
     });
     const style = {
       targetLang: profile.targetLang,
+      ...(profile.prompts ? { prompts: profile.prompts } : {}),
       notes: profile.notes,
       glossary: profile.glossary,
     };
@@ -666,6 +719,7 @@ export class TranslationService {
     if (
       this.closed ||
       this.plans.get(plan.id) !== plan ||
+      own.some(withdrawn) ||
       own.some((work) => this.claimed.get(work) !== work.state.generation)
     ) {
       if (attempt !== null) await this.store.abandonAttempt(attempt, false);
@@ -707,6 +761,10 @@ export class TranslationService {
         this.update(target, work, state);
       };
 
+    const storageFailed = () => {
+      for (const flight of flights)
+        for (const { plan: target } of flight.members) this.storageFailed(target);
+    };
     const run = async () => {
       // A failed abandonment leaves a running reservation, still charged in full.
       const abandon = async (started: boolean) => {
@@ -714,6 +772,7 @@ export class TranslationService {
           await this.store.abandonAttempt(attempt, started);
         } catch {
           // Recovery on reopen will mark the attempt unknown.
+          storageFailed();
         }
       };
       let settled = false;
@@ -797,9 +856,13 @@ export class TranslationService {
         }
         settled = true;
         if (saving) {
+          storageFailed();
           own.forEach((_, i) =>
             land(i, (target, work) =>
-              this.update(target, work, { status: "failed", reason: "internal error" }),
+              this.update(target, work, {
+                status: "failed",
+                reason: "internal error",
+              }),
             ),
           );
           return;

@@ -49,6 +49,12 @@ marker holds a random code, so document text cannot forge one, and the reply can
 while it streams. The end marker is sometimes missing from a complete reply. The last
 block is then kept if the provider says that the reply is complete.
 
+After the first end marker, the SDK and service ignore further text and wait for usage.
+More than 256 extra characters or five seconds without completion abort the request.
+Verified blocks stay stored and the full reservation counts if usage never arrived.
+[Stream prompts](sdk.md#ownership-and-prompts) can change the role and rules while
+keeping the marker protocol and checks.
+
 ## Checks
 
 [`validate.ts`](../src/validate.ts) compares inline code, URLs, identifiers, numbers, RFC

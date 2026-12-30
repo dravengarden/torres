@@ -1,11 +1,12 @@
 # Torres
 
-Torres translates English Markdown into Simplified Chinese for reading. It works block by
-block with small language models: the translation streams in while you read, and a new
-version of a document costs only the blocks that changed.
+Torres translates English Markdown into Simplified Chinese for reading.
+Use the [Node SDK](docs/sdk.md) in your program or run the [HTTP service](docs/service.md).
+Small language models translate one batch of blocks at a time. You can read as the
+translation arrives. A new version costs only the blocks that changed.
 
 [Website and live demonstration](https://dravengarden.github.io/torres/) ·
-[Run it](docs/service.md) · [HTTP API](docs/http-api.md) · [Design](docs/design.md)
+[Node SDK](docs/sdk.md) · [HTTP service](docs/service.md) · [HTTP API](docs/http-api.md) · [Design](docs/design.md)
 
 <a href="https://dravengarden.github.io/torres/">
   <picture>
@@ -14,7 +15,7 @@ version of a document costs only the blocks that changed.
   </picture>
 </a>
 
-> **Status: early.** The service, HTTP API and client library work and are tested, but
+> **Status: early.** The Node SDK, service and browser client work and are tested, but
 > no release exists and the API may change. The prompt and checks are made for
 > English to Simplified Chinese.
 
@@ -32,15 +33,32 @@ version of a document costs only the blocks that changed.
 - **Keeps a budget.** A request starts only if its worst case fits the daily and monthly
   limits. 200 blocks cost [about $0.02](docs/design.md#measurements) with GPT-6 Luna.
 
-It is a service with an HTTP API, not an agent, chat or MCP server.
-
 ## Try it
 
 You need Node 24 or later.
 
 ```bash
 git clone https://github.com/dravengarden/torres && cd torres
-npm ci && npm ci --prefix web && npm run build --prefix web
+npm ci
+```
+
+### Node SDK
+
+[Translate files directly](docs/sdk.md) with SQLite and a provider. The
+[runnable example](examples/translate.ts) uses a private OpenAI key file and spends
+money. Check the prices and limits before running it.
+
+```bash
+node examples/translate.ts ./key ./translations.db guide.md
+```
+
+The SDK currently accepts Markdown only. Wiki, pins and prompt-cache controls are
+not available yet.
+
+### HTTP service and console
+
+```bash
+npm ci --prefix web && npm run build --prefix web
 ```
 
 **Without a key**, look at the [console](docs/console.md) with an invented translation. It
@@ -71,7 +89,7 @@ ID=$(curl -s "$URL/v1/translations" -H "authorization: Bearer $TOKEN" -d '{
 curl -N "$URL/v1/translations/$ID/events?reader=me" -H "authorization: Bearer $TOKEN"
 ```
 
-## Use it in your application
+## Use the HTTP service in your application
 
 1. [Run Torres as a service](docs/service.md) with your limits and prices.
 2. Give your application's backend a token. See [who may call](#who-may-call).
@@ -89,6 +107,7 @@ network, and never let a browser hold the token.
 
 | Page | For |
 |---|---|
+| [Node SDK](docs/sdk.md) | Streams, jobs, reuse and storage in your process |
 | [Run Torres as a service](docs/service.md) | Settings, limits, callers, telemetry, other models |
 | [HTTP API](docs/http-api.md) | Routes, erasing documents, how long text is kept |
 | [Browser client](docs/client.md) | Showing a translation that is still arriving |
