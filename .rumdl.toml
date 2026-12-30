@@ -5,3 +5,7 @@ respect_gitignore = true
 # The README shows one picture per color scheme, which Markdown cannot.
 [MD033]
 allowed_elements = ["a", "picture", "source", "img"]
+
+# The SDK accepts only level-two section headings in a wiki.
+[per-file-ignores]
+"skills/torres-wiki/example.md" = ["MD041"]

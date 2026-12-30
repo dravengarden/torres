@@ -17,13 +17,13 @@ const NUMBERS = /\d+(?:[.,:]\d+)*/g;
 
 /** Read from the syntax tree, so that a link keeps its target and a number in
  * a code span is code. */
-export function protectedText(markdown: string): Protected {
+function scan(markdown: string, mask = false) {
   const code: string[] = [];
   const links: string[] = [];
   let prose = "";
   let at = 0;
   const skip = (node: SyntaxNode) => {
-    prose += `${markdown.slice(at, node.from)} `;
+    prose += markdown.slice(at, node.from) + (mask ? "…".repeat(node.to - node.from) : " ");
     at = node.to;
   };
   function visit(node: SyntaxNode) {
@@ -41,6 +41,11 @@ export function protectedText(markdown: string): Protected {
   }
   parseFragment(markdown).forEach(visit);
   prose += markdown.slice(at);
+  return { code, links, prose };
+}
+
+export function protectedText(markdown: string): Protected {
+  const { code, links, prose } = scan(markdown);
   const all = (pattern: RegExp) => [...prose.matchAll(pattern)].map((match) => match[0]);
   const ids = all(IDS);
   return {
@@ -64,3 +69,12 @@ export function reordered(before: string, after: string): boolean {
 
 export const keywordsChanged = (before: string, after: string): boolean =>
   protectedText(before).keywords.join() !== protectedText(after).keywords.join();
+
+const mask = (s: string) => "…".repeat(s.length);
+/** Mask protected spans without shifting offsets or joining words across a span. */
+export function candidateText(markdown: string) {
+  return scan(markdown, true)
+    .prose.replace(KEYWORDS, mask)
+    .replace(IDS, mask)
+    .replace(NUMBERS, mask);
+}

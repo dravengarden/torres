@@ -52,8 +52,13 @@ money. Check the prices and limits before running it.
 node examples/translate.ts ./key ./translations.db guide.md
 ```
 
-The SDK currently accepts Markdown only. Wiki, pins and prompt-cache controls are
-not available yet.
+### Project wiki
+
+Give the SDK a [wiki.md](docs/sdk.md#wiki-and-prompt-cache) for terminology and style.
+Before translating new Markdown, use the [torres-wiki skill](skills/torres-wiki/SKILL.md)
+or run `node src/wiki-cli.ts candidates guide.md notes.md`. The
+[CLI](docs/sdk.md#maintain-wikimd) also checks the wiki, shows stored translations
+and estimates the cost of a change offline.
 
 ### HTTP service and console
 

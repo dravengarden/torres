@@ -165,6 +165,40 @@ Use `retranslate()` to apply new style or examples to existing translations.
 cache hint and cold start sequencing. `"12h"` is untested and rejected. Provider
 caching is independent of the local translation memory.
 
+## Maintain wiki.md
+
+Use the [agent skill](../skills/torres-wiki/SKILL.md) before translating new files.
+Run the package bin `torres-wiki` or use Node directly. Each command accepts
+`--help` and `--json`. Keep output private. It can include document text.
+
+```bash
+node src/wiki-cli.ts candidates --wiki wiki.md guide.md notes.md
+node src/wiki-cli.ts uses --db translations.db --library manual --target zh-CN branch guide.md
+node src/wiki-cli.ts check --target zh-CN --wiki wiki.md guide.md notes.md
+node src/wiki-cli.ts preview --target zh-CN --before old.md --after wiki.md guide.md notes.md
+```
+
+Candidates fold common English plurals and require two distinct blocks.
+Check reports the first syntax error or conflict with exit 1. Overflow terms
+and unused entries are warnings. Uses looks up stored versions by SDK path,
+source and kind, preferring the same position. Supply a closed SQLite file
+without pending WAL changes. Both database commands default to owner
+`default` and all libraries. Narrow with `--owner` and `--library`.
+
+Preview compares default SDK keys, assuming the old translations exist.
+With `--db`, it counts only old hits that miss under the new key. Library
+filters old references. New keys can be reused across libraries. Estimates
+count one cold request per distinct replacement key with output as long as
+the source, excluding retries. USD stays unknown unless you give both
+`--input-usd` and `--output-usd` per million tokens. Use the highest applicable
+input rate including cache writes. The sample charges all input at this rate.
+
+Only adding both `--key-file` (private, mode 600) and `--max-usd` with prices
+enables **paid** OpenAI requests. The SDK compares one changed block (or the
+first for a style edit) with both wikis in memory using gpt-6-luna, effort
+`none`, and a shared budget for this invocation. The block and its context
+are sent to the provider. Offline commands never need a key.
+
 ## Scope
 
 The tested language pair is English to Simplified Chinese. Only Markdown is accepted.

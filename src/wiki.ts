@@ -2,15 +2,19 @@ import { createHash } from "node:crypto";
 import { type GlossaryEntry, matchingGlossary } from "./key.ts";
 import { estimateTokens, parseFragment } from "./segment.ts";
 
+export const WIKI_LIMIT = 4000;
 export interface Wiki {
+  tokens: number;
   prefix: string;
   digest: string;
   terms: GlossaryEntry[];
   overflow: GlossaryEntry[];
 }
 
+export class WikiError extends Error {}
+
 function check(ok: unknown, line: number, reason: string): asserts ok {
-  if (!ok) throw new Error(`Invalid wiki at line ${line}: ${reason}`);
+  if (!ok) throw new WikiError(`Invalid wiki at line ${line}: ${reason}`);
 }
 function tableCells(row: string) {
   const cells: string[] = [];
@@ -33,7 +37,7 @@ function tableCells(row: string) {
   return cells;
 }
 
-export function parseWiki(text: string, target: string): Wiki {
+export function parseWiki(text: string, target?: string): Wiki {
   check(typeof text === "string", 1, "expected text");
   const lines = text.split(/\r\n?|\n/).map((s) => s.trimEnd());
   const sections = ["Background", "Terms", "Style", "Examples"];
@@ -70,6 +74,7 @@ export function parseWiki(text: string, target: string): Wiki {
       const field = /^(torres-wiki|target):\s+(.+)$/.exec(line);
       check(field && !fields.has(field[1]!), n, "invalid or duplicate field");
       fields.add(field[1]!);
+      if (field[1] === "target") target ??= field[2];
       check(field[2] === (field[1] === "target" ? target : "1"), n, "wrong version or target");
       continue;
     }
@@ -127,19 +132,30 @@ export function parseWiki(text: string, target: string): Wiki {
       })
       .join("\n");
   const base = render([]);
-  check(estimateTokens(base) <= 4000, lines.length, "wiki exceeds 4000 tokens");
+  const baseTokens = estimateTokens(base);
+  check(
+    baseTokens <= WIKI_LIMIT,
+    lines.length,
+    `wiki exceeds ${WIKI_LIMIT} tokens (${baseTokens} before terms)`,
+  );
   let count = 0;
   let end = terms.length;
   while (count < end) {
     const mid = Math.ceil((count + end) / 2);
-    if (estimateTokens(render(terms.slice(0, mid))) <= 4000) count = mid;
+    if (estimateTokens(render(terms.slice(0, mid))) <= WIKI_LIMIT) count = mid;
     else end = mid - 1;
   }
   const prefix = render(terms.slice(0, count));
   const digest = createHash("sha256")
     .update(JSON.stringify([1, target, base, terms]))
     .digest("hex");
-  return { prefix, digest, terms, overflow: terms.slice(count) };
+  return {
+    tokens: estimateTokens(render(terms)),
+    prefix,
+    digest,
+    terms,
+    overflow: terms.slice(count),
+  };
 }
 
 const termLine = (e: GlossaryEntry) =>
