@@ -142,13 +142,16 @@ export class ReplyReader {
     return events;
   }
 
-  /** The provider says the reply is complete. Models sometimes leave out the
-   * end marker, so the open block is whole; the caller still validates it. */
+  /** The provider says the reply is complete. Models sometimes leave out the end
+   * marker, or write `<code end>` with the word from the instructions, so the open
+   * block is whole; the caller still validates it. */
   finish(): ReplyEvent[] {
     const events: ReplyEvent[] = [];
     if (this.ended) return events;
     const rest = this.buffer.replace(
-      new RegExp(`\\s*<<(?:${this.code}[^\\n]*|end>{0,2})?\\s*$`),
+      new RegExp(
+        `\\s*(?:<<(?:${this.code}[^\\n]*|end>{0,2})?|<{1,2}(?:${this.code}|code) end>{0,2})\\s*$`,
+      ),
       "",
     );
     this.buffer = "";

@@ -251,3 +251,14 @@ test("the time to segment grows with the document, not with its square", () => {
   // Reading back to the start for every unit takes several times longer.
   assert.ok(performance.now() - started < 5_000);
 });
+
+const lastBlock = (end: string) => {
+  const reader = new ReplyReader("a1b2c3", 1);
+  const events = [...reader.push(`<<a1b2c3 1>>\n使用 <code>x</code>${end}`), ...reader.finish()];
+  return events.find((event) => event.type === "block");
+};
+
+test("a badly written end marker is not part of the last block", () => {
+  for (const end of ["", "\n<code end>", "\n<<code end>>", "\n<a1b2c3 end>", "\n<<end>>"])
+    assert.deepEqual(lastBlock(end), { type: "block", index: 0, text: "使用 <code>x</code>" }, end);
+});
