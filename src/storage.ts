@@ -12,6 +12,7 @@ export interface Provenance {
   model: string;
   effort: string;
   promptVersion: number;
+  wikiDigest?: string;
 }
 
 export interface DocumentIdentity {
@@ -50,7 +51,14 @@ export interface Attempt {
   reservedUsd: number;
 }
 
+export type TermScope = Pick<DocumentIdentity, "owner" | "library" | "targetLang"> & {
+  prompts: string;
+};
+
 export interface Storage {
+  wikiDigest(key: string): Promise<string | undefined>;
+  chosenTerms(scope: TermScope): Promise<Map<string, string>>;
+  saveTerms(scope: TermScope, entries: ReadonlyMap<string, string>): Promise<void>;
   translations(keys: Iterable<string>): Promise<Map<string, string>>;
   saveTranslation(owner: string, entry: StoredTranslation, from: Provenance): Promise<void>;
   baseFor(document: DocumentIdentity, version: VersionInput): Promise<BaseVersion | undefined>;

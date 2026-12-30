@@ -13,6 +13,7 @@ import type { Wording } from "./prompt.ts";
 import type { Effort, Price, Provider } from "./provider.ts";
 import { MAX_SOURCE_BYTES, TranslationService, type Profile, type Snapshot } from "./service.ts";
 import type { Limits, Storage } from "./storage.ts";
+import { parseWiki } from "./wiki.ts";
 import { Store } from "./store.ts";
 
 export interface TorresOptions {
@@ -28,6 +29,9 @@ export interface StreamOptions {
   library: string;
   target: string;
   owner?: string;
+  wiki?: string;
+  newTerms?: "off" | "first";
+  promptCache?: "off" | "30m";
   prompts?: Wording & { revision?: string | number };
 }
 export interface FileInput {
@@ -223,12 +227,28 @@ export function createTorres(config: TorresOptions): Torres {
   return {
     openStream(input) {
       ensureOpen();
-      options(input, ["owner", "library", "target", "prompts"]);
+      options(input, ["owner", "library", "target", "prompts", "wiki", "newTerms", "promptCache"]);
       const { owner = "default", library, target } = input;
       text(owner, "owner");
       text(library, "library");
       text(target, "target");
-      const profile = { ...base, targetLang: target, ...wording(input.prompts) };
+      const { newTerms = "off", promptCache = "30m" } = input;
+      check(newTerms === "off" || newTerms === "first", "Invalid newTerms");
+      check(promptCache === "off" || promptCache === "30m", "Invalid promptCache");
+      const profile: Profile = {
+        ...base,
+        targetLang: target,
+        ...wording(input.prompts),
+        newTerms,
+        promptCache,
+      };
+      if (input.wiki !== undefined) {
+        try {
+          profile.wiki = parseWiki(input.wiki, target);
+        } catch (error) {
+          throw new TorresError("input", (error as Error).message);
+        }
+      }
       return {
         translate(file) {
           ensureOpen();

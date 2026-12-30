@@ -10,7 +10,11 @@ verify` before a commit.
   change makes stored translations wrong, raise `COMPATIBILITY_REVISION`. When it only
   changes how units are cut, raise `SEGMENTER_VERSION`.
 - The prompt prefix must stay the same for every request of a profile. Put data that
-  varies in `requestInput`.
+  varies after the prefix. Keep wiki normalization in `wiki.ts` and automatic choices
+  in `terms.ts`. Only matching wiki terms affect translation keys. Preserve old SQLite
+  tables and use separate tables for wiki provenance and choices.
+- Short unprotected blocks stay drafts until the complete ordered reply ends normally.
+  Keep this rule in the shared batch translator.
 - Telemetry has no document text, paths or user IDs. Labels come from fixed sets.
 - Every request to a provider goes through `Storage.startAttempt`. An attempt whose result
   is unknown counts in full and is never repeated after a restart.

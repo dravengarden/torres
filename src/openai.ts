@@ -62,8 +62,24 @@ export function openaiProvider(options: {
             },
             body: JSON.stringify({
               model: request.model,
-              instructions: request.instructions,
-              input: request.input,
+              ...(request.cachePrefix
+                ? {
+                    prompt_cache_options: { mode: "explicit", ttl: request.cachePrefix },
+                    input: [
+                      {
+                        role: "developer",
+                        content: [
+                          {
+                            type: "input_text",
+                            text: request.instructions,
+                            prompt_cache_breakpoint: { mode: "explicit" },
+                          },
+                        ],
+                      },
+                      { role: "user", content: [{ type: "input_text", text: request.input }] },
+                    ],
+                  }
+                : { instructions: request.instructions, input: request.input }),
               reasoning: { effort: request.effort },
               max_output_tokens: request.maxOutputTokens,
               stream: true,

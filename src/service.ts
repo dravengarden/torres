@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { candidates, choices, termHints, termPrompt, type Settlement } from "./terms.ts";
+import type { Wiki } from "./wiki.ts";
 import { alignEdits } from "./align.ts";
 import type { DegradedReason, ServiceEvent, ServiceUsage, Submission, UnitState } from "./api.ts";
 import { type GlossaryEntry, translationKey } from "./key.ts";
@@ -32,6 +34,9 @@ export interface Profile {
   glossary: readonly GlossaryEntry[];
   styleRevision: number | string;
   prompts?: Wording;
+  wiki?: Wiki;
+  promptCache?: "30m" | "off";
+  newTerms?: "first" | "off";
   /** A stream has reader-scoped demand, including prefetch. */
   stream?: boolean;
 }
@@ -72,6 +77,8 @@ interface Plan {
   work: Work[];
   readers: Map<string, Focus>;
   listeners: Map<(event: ServiceEvent) => void, { erased: () => void; storageFailed: () => void }>;
+  cacheKey?: string;
+  terms?: Settlement;
   dispatched: boolean;
   idle: boolean;
   usedAt: number;
@@ -115,6 +122,9 @@ export class TranslationService {
   private readonly running = new Set<Promise<unknown>>();
   private readonly claimed = new Map<Work, number>();
   private readonly preparing = new Set<Account>();
+  private readonly settling = new Set<string>();
+  private readonly warming = new Set<string>();
+  private readonly warmUntil = new Map<string, number>();
   private writes = Promise.resolve();
 
   private wake: ReturnType<typeof setTimeout> | undefined;
@@ -158,7 +168,7 @@ export class TranslationService {
         owner,
         unit,
         targetLang: profile.targetLang,
-        glossary: profile.glossary,
+        glossary: profile.wiki?.terms ?? profile.glossary,
         styleRevision: profile.styleRevision,
       }),
     }));
@@ -201,6 +211,7 @@ export class TranslationService {
           profile.glossary,
           SEGMENTER_VERSION,
           ...(profile.prompts ? [profile.prompts] : []),
+          ...(profile.stream ? [profile.wiki?.digest, profile.newTerms, profile.promptCache] : []),
         ]),
       )
       .digest("hex")
@@ -273,6 +284,27 @@ export class TranslationService {
       idle: false,
       usedAt: this.now(),
     };
+    if (profile.promptCache === "30m") {
+      const prefix = instructions(profile);
+      if (estimateTokens(prefix) >= 1024)
+        plan.cacheKey = createHash("sha256")
+          .update(JSON.stringify([profile.account, profile.model, prefix]))
+          .digest("hex");
+    }
+    if (profile.newTerms === "first") {
+      const scope = {
+        owner,
+        library: input.library,
+        targetLang: profile.targetLang,
+        prompts: createHash("sha256")
+          .update(JSON.stringify([profile.styleRevision, profile.prompts]))
+          .digest("hex"),
+      };
+      const chosen = await this.store.chosenTerms(scope).catch(() => undefined);
+      const missing = work.filter((w) => w.state.status === "waiting").map((w) => w.unit.source);
+      if (chosen)
+        plan.terms = { scope, chosen, pending: candidates(missing, profile.wiki, chosen) };
+    }
     this.plans.set(id, plan);
     this.account(profile);
     this.forgetPlans();
@@ -520,7 +552,10 @@ export class TranslationService {
       | undefined;
     for (const plan of this.plans.values()) {
       if (plan.profile.account !== name) continue;
+      if (plan.cacheKey && this.warming.has(plan.cacheKey)) continue;
+      const busy = plan.terms && this.settling.has(JSON.stringify(plan.terms.scope));
       const wanted = plan.work.flatMap((work, index) => {
+        if (busy && this.needsTerms(plan, work)) return [];
         const priority = work.state.status === "waiting" ? this.priority(plan, index) : undefined;
         return priority === undefined ? [] : [{ work, priority }];
       });
@@ -537,6 +572,8 @@ export class TranslationService {
     let tokens = 0;
     for (const { work } of best.wanted.toSorted((a, b) => a.priority - b.priority)) {
       if (keys.has(work.unit.key)) continue;
+      if (batch.length && this.needsTerms(plan, batch[0]!) !== this.needsTerms(plan, work))
+        continue;
       const size = estimateTokens(work.unit.source);
       const [maxTokens, maxUnits] = first
         ? [FIRST_TOKENS, background ? BATCH_UNITS : FIRST_UNITS]
@@ -549,6 +586,83 @@ export class TranslationService {
       tokens += size;
     }
     return { plan, work: batch, background };
+  }
+
+  private needsTerms(plan: Plan, work: Work) {
+    if (!plan.terms?.pending.length) return false;
+    const source = work.unit.source.toLowerCase();
+    return plan.terms.pending.some(({ term }) => source.includes(term));
+  }
+
+  private startTerms(plan: Plan, terms: Settlement, account: Account) {
+    const key = JSON.stringify(terms.scope);
+    this.settling.add(key);
+    account.running++;
+    const task = this.choose(plan, terms)
+      .catch(() => new Map<string, string>())
+      .then((result) =>
+        this.ordered(async () => {
+          if (this.plans.get(plan.id) !== plan) return;
+          if (result.size) await this.store.saveTerms(terms.scope, result);
+          for (const other of this.plans.values()) {
+            const state = other.terms;
+            if (!state || JSON.stringify(state.scope) !== key) continue;
+            for (const [term, value] of result) state.chosen.set(term, value);
+            state.pending = state.pending.filter((c) => !result.has(c.term));
+          }
+        }),
+      )
+      .catch(() => {})
+      .finally(() => {
+        terms.pending = [];
+        this.settling.delete(key);
+        account.running--;
+        this.schedule();
+      });
+    this.track(task);
+    this.schedule();
+  }
+
+  private async choose(plan: Plan, terms: Settlement) {
+    const { profile, owner } = plan;
+    const { price, model, effort, provider, account, limits, targetLang } = profile;
+    const request = termPrompt(terms.pending, targetLang, profile.wiki);
+    const prompt = estimateTokens(request.instructions + request.input) + 60;
+    const reservedUsd =
+      (prompt * Math.max(price.input, price.cacheWrite) + request.maxOutputTokens * price.output) /
+      1e6;
+    const empty = new Map<string, string>();
+    const id = await this.store.startAttempt(
+      { owner, account, model, units: 0, reservedUsd },
+      limits,
+    );
+    if (id === null) return empty;
+    if (this.closed || this.plans.get(plan.id) !== plan || !plan.readers.size) {
+      await this.store.abandonAttempt(id, false);
+      return empty;
+    }
+    let text = "";
+    let started = true,
+      settled = false;
+    try {
+      for await (const event of provider.stream({ model, effort, ...request })) {
+        if (event.type === "delta") {
+          text += event.text;
+          continue;
+        }
+        if (event.usage) {
+          await this.store.settleAttempt(id, event.usage, costUsd(event.usage, price));
+          settled = true;
+        }
+        return event.truncated ? empty : choices(text, terms.pending, targetLang);
+      }
+      return empty;
+    } catch (error) {
+      if (error instanceof ProviderError) started = error.started;
+      return empty;
+    } finally {
+      if (!settled) await this.store.abandonAttempt(id, started);
+    }
   }
 
   private schedule() {
@@ -565,6 +679,10 @@ export class TranslationService {
         // A reader who arrives should find a free slot.
         const slots = next.background && concurrency > 1 ? concurrency - 1 : concurrency;
         if (account.running >= slots) continue;
+        if (next.plan.terms && this.needsTerms(next.plan, next.work[0]!)) {
+          this.startTerms(next.plan, next.plan.terms, account);
+          continue;
+        }
         this.dispatch(next.plan, next.work, account);
       }
     }
@@ -691,14 +809,10 @@ export class TranslationService {
         ...(work.previous && !work.tries ? { previous: work.previous } : {}),
       };
     });
-    const style = {
-      targetLang: profile.targetLang,
-      ...(profile.prompts ? { prompts: profile.prompts } : {}),
-      notes: profile.notes,
-      glossary: profile.glossary,
-    };
+    const hints = termHints(units.map((u) => u.source).join("\n"), profile.wiki, plan.terms);
     const prompt =
-      estimateTokens(instructions(style)) +
+      estimateTokens(instructions(profile)) +
+      estimateTokens(hints) +
       units.reduce((sum, unit) => sum + 60 + estimateTokens(JSON.stringify(unit)) * 2, 0);
     const { price } = profile;
     const reservedUsd =
@@ -730,6 +844,18 @@ export class TranslationService {
       this.setDegraded(profile.account, "budget");
       return;
     }
+    const { cacheKey } = plan;
+    let cold = cacheKey && (this.warmUntil.get(cacheKey) ?? -Infinity) <= this.now();
+    if (cold && cacheKey) this.warming.add(cacheKey);
+    const firstText = () => {
+      if (cacheKey && cold && this.warming.delete(cacheKey)) {
+        cold = false;
+        for (const [key, until] of this.warmUntil)
+          if (until <= this.now()) this.warmUntil.delete(key);
+        this.warmUntil.set(cacheKey, this.now() + 30 * 60_000);
+        this.schedule();
+      }
+    };
     plan.dispatched = true;
     account.running++;
     const flights = own.map((work) => {
@@ -785,7 +911,11 @@ export class TranslationService {
       let verified = 0;
       const rejected: string[] = [];
       try {
-        for await (const event of translateBatch(profile, style, units)) {
+        for await (const event of translateBatch(profile, profile, units, {
+          hints,
+          firstText,
+          ...(cacheKey ? { cachePrefix: "30m" as const } : {}),
+        })) {
           if (event.type === "usage") {
             if (event.usage) {
               used = event.usage;
@@ -828,6 +958,7 @@ export class TranslationService {
                   model: profile.model,
                   effort: profile.effort,
                   promptVersion: PROMPT_VERSION,
+                  ...(profile.wiki ? { wikiDigest: profile.wiki.digest } : {}),
                 },
               );
             });
@@ -877,6 +1008,7 @@ export class TranslationService {
           ),
         );
       } finally {
+        if (cold && cacheKey) this.warming.delete(cacheKey);
         if (!settled) await abandon(true);
         account.running--;
         this.observe({

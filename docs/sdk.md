@@ -120,9 +120,60 @@ or integer `revision` to reuse translations across wording edits, and change it 
 the old wording would produce unsuitable translations. Default prompts keep the
 existing keys.
 
+## Wiki and new terms
+
+```ts
+const stream = torres.openStream({
+  library: "manual",
+  target: "zh-CN",
+  wiki: await readFile("wiki.md", "utf8"),
+  promptCache: "30m",
+  newTerms: "first",
+});
+```
+
+All three extra options are optional. A wiki belongs to the stream for its lifetime.
+Open a new stream to use an edit. The two fields are required and the target must
+match. Each of these four sections may occur once, in any order.
+
+````markdown
+---
+torres-wiki: 1
+target: zh-CN
+---
+## Background
+A gardening guide.
+## Terms
+| Source | Translation | Note |
+|---|---|---|
+| branch | 树枝 | noun |
+| GardenKit | keep | |
+## Style
+Use short sentences.
+## Examples
+Prune a branch → 修剪树枝
+````
+
+Use `keep` to copy a term unchanged. Use three columns, even for an empty note.
+A malformed wiki raises an input error with the line number. The wiki has room for
+4,000 estimated tokens in the prefix. Extra terms travel only with matching blocks.
+The other sections must fit. Changing a translation affects only matching blocks.
+Use `retranslate()` to apply new style or examples to existing translations.
+
+`promptCache` defaults to `"30m"`. Set it to `"off"` to skip the explicit provider
+cache hint and cold start sequencing. `"12h"` is untested and rejected. Provider
+caching is independent of the local translation memory.
+
+`newTerms` defaults to `"off"` because errors in meaning are still being checked.
+With `"first"`, one extra paid request can choose usual translations for up to 128
+terms found in at least three missing blocks. Blocks without candidates can proceed.
+A failure or refused reservation skips the step. Choices can vary with the sense of
+a sentence and never override wiki terms. They survive edits within the same owner,
+library, target and prompts. Erasing the library removes them.
+
 ## Scope
 
 The tested language pair is English to Simplified Chinese. Only Markdown is accepted.
-There is no wiki, plain-text mode, pinning, prompt-cache control, browser storage or
+There is no plain-text mode, pinning, browser storage or
 gateway in this SDK. These options are rejected. For browser clients, use the
 [HTTP service](service.md) through your backend.

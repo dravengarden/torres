@@ -151,3 +151,43 @@ test("failures are classified, say whether work started and hide provider text",
     ["interrupted", true, undefined],
   );
 });
+
+test("explicit retention ends at the developer prefix", async () => {
+  let body;
+  await using server = await serve((req, res) => {
+    let json = "";
+    req.on("data", (chunk) => (json += chunk));
+    req.on("end", () => {
+      body = JSON.parse(json);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end('data: {"type":"response.completed","response":{}}\n\n');
+    });
+  });
+  const provider = openaiProvider({ apiKey: "test", baseUrl: server.url });
+  for await (const event of provider.stream({
+    model: "m",
+    effort: "none",
+    instructions: "prefix",
+    input: "variable",
+    maxOutputTokens: 100,
+    cachePrefix: "30m",
+  }))
+    assert.equal(event.type, "done");
+  assert.deepEqual(body, {
+    model: "m",
+    reasoning: { effort: "none" },
+    max_output_tokens: 100,
+    stream: true,
+    store: false,
+    prompt_cache_options: { mode: "explicit", ttl: "30m" },
+    input: [
+      {
+        role: "developer",
+        content: [
+          { type: "input_text", text: "prefix", prompt_cache_breakpoint: { mode: "explicit" } },
+        ],
+      },
+      { role: "user", content: [{ type: "input_text", text: "variable" }] },
+    ],
+  });
+});

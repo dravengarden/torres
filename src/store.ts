@@ -3,6 +3,7 @@ import type { UsageDay, UsageRequest } from "./api.ts";
 import type { Usage } from "./provider.ts";
 import type {
   Storage,
+  TermScope,
   Attempt,
   StoredTranslation,
   Provenance,
@@ -28,6 +29,15 @@ CREATE TABLE IF NOT EXISTS translations (
   created_at INTEGER NOT NULL,
   used_at INTEGER NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS translation_wikis (
+ key TEXT PRIMARY KEY REFERENCES translations(key) ON DELETE CASCADE,
+ digest TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS chosen_terms (
+ owner TEXT NOT NULL, library TEXT NOT NULL, target TEXT NOT NULL, prompts TEXT NOT NULL,
+ term TEXT NOT NULL, translation TEXT NOT NULL,
+ PRIMARY KEY(owner,library,target,prompts,term)
+) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS translations_used ON translations (used_at);
 CREATE TABLE IF NOT EXISTS documents (
   id INTEGER PRIMARY KEY,
@@ -140,26 +150,56 @@ export class Store implements Storage {
     return found;
   }
 
+  async wikiDigest(key: string) {
+    return this.sql("SELECT digest FROM translation_wikis WHERE key=?").get(key)?.digest as
+      | string
+      | undefined;
+  }
+  async chosenTerms(s: TermScope) {
+    return new Map(
+      this.sql(
+        "SELECT term,translation FROM chosen_terms WHERE owner=? AND library=? AND target=? AND prompts=?",
+      )
+        .all(s.owner, s.library, s.targetLang, s.prompts)
+        .map((row) => [String(row.term), String(row.translation)]),
+    );
+  }
+  async saveTerms(s: TermScope, entries: ReadonlyMap<string, string>) {
+    this.transaction(() => {
+      const insert = this.sql("INSERT OR REPLACE INTO chosen_terms VALUES (?,?,?,?,?,?)");
+      for (const [term, value] of entries)
+        insert.run(s.owner, s.library, s.targetLang, s.prompts, term, value);
+    });
+  }
+
   async saveTranslation(owner: string, entry: StoredTranslation, from: Provenance) {
     const now = this.now();
-    this.sql(
-      `INSERT INTO translations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    this.transaction(() => {
+      this.sql(
+        `INSERT INTO translations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (key) DO UPDATE SET translation = excluded.translation,
          provider = excluded.provider, model = excluded.model, effort = excluded.effort,
          prompt_version = excluded.prompt_version, created_at = excluded.created_at,
          used_at = excluded.used_at`,
-    ).run(
-      entry.key,
-      owner,
-      entry.source,
-      entry.translation,
-      from.provider,
-      from.model,
-      from.effort,
-      from.promptVersion,
-      now,
-      now,
-    );
+      ).run(
+        entry.key,
+        owner,
+        entry.source,
+        entry.translation,
+        from.provider,
+        from.model,
+        from.effort,
+        from.promptVersion,
+        now,
+        now,
+      );
+      if (from.wikiDigest)
+        this.sql("INSERT OR REPLACE INTO translation_wikis VALUES (?,?)").run(
+          entry.key,
+          from.wikiDigest,
+        );
+      else this.sql("DELETE FROM translation_wikis WHERE key=?").run(entry.key);
+    });
   }
 
   /** The best earlier version to translate against: the same lineage's newest
@@ -242,6 +282,7 @@ export class Store implements Storage {
   async erase(owner: string, library: string): Promise<boolean> {
     try {
       this.transaction(() => {
+        this.sql("DELETE FROM chosen_terms WHERE owner=? AND library=?").run(owner, library);
         this.sql("DELETE FROM documents WHERE owner = ? AND library = ?").run(owner, library);
         this.sql(
           `DELETE FROM translations WHERE owner = ?

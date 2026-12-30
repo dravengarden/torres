@@ -3,6 +3,8 @@ export type Effort = "none" | "low" | "medium";
 export interface ModelRequest {
   model: string;
   effort: Effort;
+  /** Optional retention hint for the instructions alone. */
+  cachePrefix?: "30m";
   instructions: string;
   input: string;
   maxOutputTokens: number;

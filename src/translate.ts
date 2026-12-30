@@ -1,3 +1,5 @@
+import { SHORT_CHARS } from "./key.ts";
+import { protectedText } from "./protected.ts";
 import { randomBytes } from "node:crypto";
 import { instructions, type PromptUnit, ReplyReader, requestInput, type Style } from "./prompt.ts";
 import type { Effort, Provider, Usage } from "./provider.ts";
@@ -34,7 +36,12 @@ export async function* translateBatch(
   route: Route,
   style: Style,
   units: readonly BatchUnit[],
-  signal?: AbortSignal,
+  {
+    signal,
+    cachePrefix,
+    firstText,
+    hints = "",
+  }: { signal?: AbortSignal; cachePrefix?: "30m"; firstText?: () => void; hints?: string } = {},
 ): AsyncGenerator<BatchEvent> {
   const code = randomBytes(3).toString("hex");
   const reader = new ReplyReader(code, units.length);
@@ -53,12 +60,23 @@ export async function* translateBatch(
       ? { type: "unverified", id: unit.id, translation, reason }
       : { type: "verified", id: unit.id, translation };
   };
+  const held = new Map<number, string>();
+  function* receive(index: number, text: string): Generator<BatchEvent> {
+    const { source } = units[index]!;
+    if (
+      source.length <= SHORT_CHARS &&
+      Object.values(protectedText(source)).every((parts) => !parts.length)
+    )
+      held.set(index, text);
+    else yield settle(index, text);
+  }
   const tail = new AbortController();
   const stream = route.provider.stream({
     model: route.model,
     effort: route.effort,
     instructions: instructions(style),
-    input: requestInput(code, units),
+    ...(cachePrefix ? { cachePrefix } : {}),
+    input: hints + requestInput(code, units),
     maxOutputTokens: outputCap(units, route.effort),
     signal: signal ? AbortSignal.any([signal, tail.signal]) : tail.signal,
   });
@@ -80,11 +98,17 @@ export async function* translateBatch(
       if (event.type === "done") {
         usage = event.usage;
         truncated = event.truncated;
-        if (!truncated)
+        if (!truncated) {
           for (const reply of reader.finish()) {
-            if (reply.type === "block") yield settle(reply.index, reply.text);
+            if (reply.type === "block") yield* receive(reply.index, reply.text);
           }
+          if (reader.complete) for (const [index, text] of held) yield settle(index, text);
+        }
         break;
+      }
+      if (event.text && firstText) {
+        firstText();
+        firstText = undefined;
       }
       const replies = reader.push(event.text);
       if (reader.ended) {
@@ -94,7 +118,7 @@ export async function* translateBatch(
       for (const reply of replies) {
         if (reply.type === "delta")
           yield { type: "delta", id: units[reply.index]!.id, text: reply.text };
-        else if (reply.type === "block") yield settle(reply.index, reply.text);
+        else if (reply.type === "block") yield* receive(reply.index, reply.text);
       }
     }
   } catch (error) {

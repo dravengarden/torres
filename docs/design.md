@@ -27,7 +27,12 @@ translation is shown to a reader only when it comes from the reader's own earlie
 version, and never when an RFC 2119 word changed.
 
 [`Storage`](../src/storage.ts) is asynchronous. The service uses
-[`Store`](../src/store.ts) with the existing SQLite schema and keys.
+[`Store`](../src/store.ts) with the existing SQLite tables and keys.
+Two additional tables hold wiki digests by translation key and chosen terms by
+owner, library, target and prompts. Saving a translation replaces its provenance
+atomically. The digest covers the whole normalized wiki, including overflow.
+Only matching wiki source and translation pairs enter the existing glossary key.
+Notes and automatic choices stay out of the key.
 [`MemoryStore`](../src/memory.ts) keeps the same data until closed and measures size
 by its UTF-8 JSON representation. Both keep two versions per lineage. When space runs
 out, text that no known version uses goes first.
@@ -55,11 +60,30 @@ Verified blocks stay stored and the full reservation counts if usage never arriv
 [Stream prompts](sdk.md#ownership-and-prompts) can change the role and rules while
 keeping the marker protocol and checks.
 
+[Wiki parsing](../src/wiki.ts) normalizes line endings, trailing space, section
+order and table layout. Sorted terms fill the remaining prefix space in order.
+Overflow and matching [chosen terms](../src/terms.ts) precede the numbered input.
+For SDK prefixes of at least 1,024 estimated tokens the default provider hint
+marks the end of the instructions. One cold request starts first. Its first text
+or departure releases the other requests sharing that prefix. Providers can
+ignore the hint.
+
+Term selection counts each word or adjacent pair once per missing block and
+excludes protected text. The scheduler reserves a slot and a ledger attempt with
+zero translation blocks. Jobs with the same scope share choices after the save.
+Erasure and term writes use the same queue as translation saves.
+
 ## Checks
 
 [`validate.ts`](../src/validate.ts) compares inline code, URLs, identifiers, numbers, RFC
 2119 words and Markdown structure. A failed block is tried once more alone, then shown as
 unverified. "Verified" means that these checks passed, not that a person read it.
+
+For blocks up to 40 characters without protected text or numbers, the SDK and
+HTTP service stream drafts but wait for normal completion and a full sequence of
+ordered markers before verification. Missing, duplicate or reordered markers
+leave these blocks for individual retry. Other blocks can pass as soon as the
+next marker arrives.
 
 ## Scheduling
 

@@ -19,6 +19,7 @@ export interface Wording {
 }
 
 export interface Style {
+  wiki?: import("./wiki.ts").Wiki;
   prompts?: Wording;
   targetLang: string;
   notes: string;
@@ -63,6 +64,7 @@ export function instructions(style: Style): string {
       : [style.prompts.translation]),
     ...(style.notes ? ["", "Style", style.notes] : []),
     ...(glossary.length ? ["", "Glossary", ...glossary] : []),
+    ...(style.wiki?.prefix ? ["", style.wiki.prefix] : []),
   ].join("\n");
 }
 
@@ -112,6 +114,10 @@ export class ReplyReader {
   private current: number | undefined;
   private text = "";
   private readonly seen = new Set<number>();
+  private ordered = true;
+  get complete() {
+    return this.ordered && this.seen.size === this.count;
+  }
   ended = false;
   trailing = 0;
 
@@ -141,6 +147,7 @@ export class ReplyReader {
         events.push({ type: "end" });
       } else {
         const index = Number(match[1]) - 1;
+        if (index !== this.seen.size) this.ordered = false;
         this.current =
           index >= 0 && index < this.count && !this.seen.has(index) ? index : undefined;
         if (this.current !== undefined) this.seen.add(this.current);
@@ -189,6 +196,7 @@ export class ReplyReader {
   }
 
   private close(events: ReplyEvent[]) {
+    if (this.current !== undefined && !this.text.trim()) this.ordered = false;
     if (this.current !== undefined)
       events.push({ type: "block", index: this.current, text: this.text.trim() });
     this.current = undefined;

@@ -6,6 +6,7 @@ export const COMPATIBILITY_REVISION = 1;
 
 export interface GlossaryEntry {
   term: string;
+  note?: string;
   translation: string;
 }
 
@@ -19,7 +20,7 @@ export const matchingGlossary = (
     .toSorted((a, b) => (a.term < b.term ? -1 : a.term > b.term ? 1 : 0));
 };
 
-const SHORT_CHARS = 40;
+export const SHORT_CHARS = 40;
 
 /** Short text means different things in different places ("Delivery"), so its
  * place is part of its identity. Longer prose explains itself. */

@@ -331,6 +331,7 @@ test(
   { timeout: 10000 },
   async () => {
     for (const tail of ["blanks", "repeated", "silent"]) {
+      const protectedFile = { ...many, source: "Wait 5 seconds." };
       const store = new MemoryStore();
       let reserved = 0,
         aborted = false;
@@ -345,7 +346,7 @@ test(
             yield {
               type: "delta",
               text:
-                `<<${code} 1>>\n译：${file.source}\n${end}` +
+                `<<${code} 1>>\n译：${protectedFile.source}\n${end}` +
                 (tail === "blanks" ? " ".repeat(257) : ""),
             };
             if (tail === "silent") {
@@ -364,12 +365,12 @@ test(
       const app = createTorres(config(provider, store));
       const start = performance.now();
       const stream = app.openStream(streamOptions);
-      const result = await stream.translate(file).result();
+      const result = await stream.translate(protectedFile).result();
       await tick();
       assert.ok(aborted);
       if (tail === "silent") assert.ok(performance.now() - start >= 4900);
       assert.ok(result.complete);
-      assert.deepEqual(await stream.lookup(file), result);
+      assert.deepEqual(await stream.lookup(protectedFile), result);
       const usage = await app.usage();
       assert.equal(usage.recent.length, 1);
       assert.equal(usage.recent[0]!.state, "lost");
@@ -477,5 +478,300 @@ test("different wording with one storage revision isolates concurrent flights an
   fake.release();
   assert.equal((await third.result()).complete, false);
   assert.equal(fake.requests.length, 6);
+  await app.close();
+});
+
+const front = "---\ntorres-wiki: 1\ntarget: zh-CN\n---\n";
+const table = front + "## Terms\n| Source | Translation | Note |\n|---|---|---|\n";
+const wiki = table + "|sample|样本|noun|\n|branch|keep||";
+const longWiki = wiki + "\n## Background\n" + "Context. ".repeat(600);
+
+test("wiki errors identify the line without including the input", async () => {
+  const fake = fakeProvider(),
+    app = createTorres(config(fake.provider));
+  for (const bad of [
+    "private",
+    front.replace("zh-CN", "private"),
+    front + "## private",
+    front + "## Style\n## Style",
+    table + "|private||note|",
+    wiki + "\n|sample|private||",
+    front + "## Style\n" + "private".repeat(3000),
+  ]) {
+    assert.throws(
+      () => app.openStream({ ...streamOptions, wiki: bad }),
+      (e) =>
+        e instanceof TorresError &&
+        e.code === "input" &&
+        /line \d+/.test(e.message) &&
+        !e.message.includes("private"),
+    );
+  }
+  for (const bad of [{ promptCache: "12h" }, { newTerms: "auto" }])
+    assert.throws(
+      () => app.openStream({ ...streamOptions, ...bad } as typeof streamOptions),
+      typed("input"),
+    );
+  assert.equal(fake.requests.length, 0);
+  await app.close();
+});
+
+test("normalized wiki prefix is stable and only a matching translation changes the key", async () => {
+  const fake = fakeProvider(),
+    store = new MemoryStore(),
+    app = createTorres(config(fake.provider, store));
+  const reordered = (table + "| branch | keep | |\n| sample | 样本 | noun |").replaceAll(
+    "\n",
+    "  \r\n",
+  );
+  const open = (w: string) => app.openStream({ ...streamOptions, wiki: w });
+  for (let i = 0; i < 14; i++) {
+    const job = open(i % 2 ? wiki : reordered).translate({ ...file, source: "Example " + i });
+    const [snapshot] = await collect(job);
+    assert.ok(snapshot?.type === "snapshot");
+    assert.match((await store.wikiDigest(snapshot.plan[0]!.key))!, /^[a-f0-9]{64}$/);
+  }
+  assert.equal(new Set(fake.requests.map((r) => r.instructions)).size, 1);
+  assert.match(fake.requests[0]!.instructions, /branch → branch/);
+  assert.ok(fake.requests.every((r) => !r.cachePrefix));
+  const doc = { ...file, source: "A sample.\n\nA branch." };
+  await open(wiki).translate(doc).result();
+  const edited = wiki + "\n## Style\nConcise.";
+  assert.ok((await open(edited).lookup(doc)).complete);
+  assert.deepEqual(
+    (await open(edited.replace("样本", "示例")).lookup(doc)).kept.map((k) => k.index),
+    [0],
+  );
+  const overflow = wiki + "\n## Background\n" + "x".repeat(15980);
+  for (const source of ["Sample here.", "Other text."])
+    await open(overflow)
+      .translate({ ...file, source })
+      .result();
+  const [hit, miss] = fake.requests.slice(-2);
+  assert.equal(hit!.instructions, miss!.instructions);
+  assert.doesNotMatch(hit!.instructions, /样本/);
+  assert.match(hit!.input, /样本/);
+  assert.doesNotMatch(miss!.input, /样本/);
+  await app.close();
+});
+
+test("a cold prefix releases parallel work on first text before completion", async () => {
+  const fake = fakeProvider(),
+    first = Promise.withResolvers<void>(),
+    finish = Promise.withResolvers<void>();
+  let calls = 0;
+  const app = createTorres(
+    config({
+      ...fake.provider,
+      async *stream(req) {
+        if (++calls === 1) {
+          await first.promise;
+          yield { type: "delta", text: " " };
+          await finish.promise;
+        }
+        yield* fake.provider.stream(req);
+      },
+    }),
+  );
+  const stream = app.openStream({ ...streamOptions, wiki: longWiki });
+  const job = stream.translate(many);
+  await tick();
+  assert.equal(calls, 1);
+  first.resolve();
+  await tick();
+  assert.equal(calls, 2);
+  finish.resolve();
+  assert.ok((await job.result()).complete);
+  assert.ok(fake.requests.every((r) => r.cachePrefix === "30m"));
+  const off = app.openStream({ ...streamOptions, wiki: longWiki, promptCache: "off" });
+  await off.translate(file).result();
+  assert.equal(fake.requests.at(-1)!.cachePrefix, undefined);
+  await app.close();
+});
+
+test("shifted, reordered, truncated and interrupted short cells stay drafts until retried", async () => {
+  for (const mode of ["shift", "order", "truncated", "failure"]) {
+    const fake = fakeProvider(),
+      store = new MemoryStore();
+    let calls = 0;
+    const app = createTorres(
+      config(
+        {
+          ...fake.provider,
+          async *stream(req) {
+            if (calls++) return yield* fake.provider.stream(req);
+            const code = /<<(\w+) 1>>/.exec(req.input)![1];
+            const indexes = mode === "shift" ? [1, 2] : mode === "order" ? [2, 1, 3] : [1, 2, 3];
+            yield {
+              type: "delta",
+              text: indexes.map((i) => `<<${code} ${i}>>\n错位\n`).join("") + `<<${code} end>>`,
+            };
+            if (mode === "failure") throw new ProviderError("interrupted", "lost", true, 1);
+            yield { type: "done", usage: null, truncated: mode === "truncated" };
+          },
+        },
+        store,
+      ),
+    );
+    const stream = app.openStream(streamOptions);
+    const doc = { ...file, source: "| Red | Green | Blue |\n|---|---|---|" };
+    const job = stream.translate(doc);
+    const events = await collect(job);
+    assert.ok(events.some((e) => e.type === "delta" && e.text.includes("错位")));
+    assert.equal(calls, 4);
+    assert.ok((await job.result()).complete);
+    assert.doesNotMatch((await stream.lookup(doc)).text, /错位/);
+    await app.close();
+  }
+});
+
+const recurring = {
+  ...file,
+  source: "Branch alpha.\n\nBranch beta.\n\nBranch gamma.\n\nUnrelated.",
+};
+const firstOptions = { ...streamOptions, newTerms: "first" as const };
+function termProvider() {
+  const fake = fakeProvider(),
+    release = Promise.withResolvers<void>();
+  let count = 0;
+  const provider: Provider = {
+    ...fake.provider,
+    async *stream(req) {
+      if (!req.input.startsWith("[")) return yield* fake.provider.stream(req);
+      count++;
+      await release.promise;
+      yield { type: "delta", text: "1 | 分支\n2 | bad!\n999 | 错" };
+      yield {
+        type: "done",
+        usage: { input: 20, output: 5, cachedInput: 0, cacheWrite: 0, reasoning: 0 },
+        truncated: false,
+      };
+    },
+  };
+  return { fake, provider, release, count: () => count };
+}
+
+test("two files share term selection, unrelated work continues, and later edits reuse choices", async () => {
+  const { fake, provider, release, count } = termProvider();
+  class Slow extends MemoryStore {
+    override async saveTerms(...args: Parameters<MemoryStore["saveTerms"]>) {
+      await tick();
+      await super.saveTerms(...args);
+    }
+  }
+  const store = new Slow(),
+    app = createTorres(config(provider, store));
+  const stream = app.openStream(firstOptions);
+  const jobs = [
+    recurring,
+    { ...recurring, path: "b.md", source: recurring.source.replace("alpha", "delta") },
+  ].map((f) => stream.translate(f).result());
+  await tick();
+  assert.equal(count(), 1);
+  assert.deepEqual(sentTo(fake.requests), [["Unrelated."]]);
+  release.resolve();
+  assert.ok((await Promise.all(jobs)).every((r) => r.complete));
+  assert.equal(count(), 1);
+  assert.ok(
+    fake.requests
+      .slice(1)
+      .every(
+        (r) =>
+          r.input.includes("different sense") &&
+          r.input.includes("分支") &&
+          !r.instructions.includes("分支"),
+      ),
+  );
+  assert.equal((await app.usage()).recent.filter((r) => r.units === 0).length, 1);
+  await app.close();
+  const next = createTorres(config(provider, store)),
+    again = next.openStream(firstOptions);
+  const before = fake.requests.length;
+  assert.ok((await again.translate(recurring).result()).complete);
+  assert.equal(fake.requests.length, before);
+  await again.translate({ ...file, source: "Branch added." }).result();
+  assert.match(fake.requests.at(-1)!.input, /分支/);
+  await next
+    .openStream({ ...firstOptions, wiki })
+    .translate({ ...file, source: "Branch kept." })
+    .result();
+  assert.doesNotMatch(fake.requests.at(-1)!.input, /分支/);
+  assert.equal(count(), 1);
+  await next.erase(streamOptions.library);
+  await again.translate(recurring).result();
+  assert.equal(count(), 2);
+  await next.close();
+});
+
+test("settlement failure, refusal, erase and close leave no stranded requests", async () => {
+  for (const mode of ["failure", "budget", "erase", "close"]) {
+    const { fake, provider, release, count } = termProvider();
+    class Slow extends MemoryStore {
+      override async startAttempt(...args: Parameters<MemoryStore["startAttempt"]>) {
+        await tick();
+        if (mode === "budget" && !args[0].units) return null;
+        return super.startAttempt(...args);
+      }
+    }
+    const store = new Slow(),
+      app = createTorres(
+        config(
+          {
+            ...provider,
+            async *stream(req) {
+              if (mode === "failure" && req.input.startsWith("["))
+                throw new ProviderError("interrupted", "lost", true);
+              yield* provider.stream(req);
+            },
+          },
+          store,
+        ),
+      );
+    const stream = app.openStream(firstOptions);
+    const job = stream.translate({
+      ...recurring,
+      source: recurring.source.split("\n\n").slice(0, 3).join("\n\n"),
+    });
+    if (mode === "failure" || mode === "budget") {
+      assert.ok((await job.result()).complete);
+      assert.ok(fake.requests.every((r) => !r.input.includes("分支")));
+      assert.equal(
+        (await app.usage()).recent.some((r) => r.state === "lost"),
+        mode === "failure",
+      );
+    } else {
+      await tick();
+      await tick();
+      assert.equal(count(), 1);
+      const stopped = assert.rejects(job.result(), typed(mode === "erase" ? "erased" : "closed"));
+      if (mode === "erase") await app.erase(streamOptions.library);
+      const closing = app.close();
+      await stopped;
+      assert.equal(fake.requests.length, 0);
+      release.resolve();
+      await closing;
+      assert.equal((await store.usage("fake", 1, 10)).recent[0]!.state, "settled");
+      if (mode === "erase") {
+        const reopened = createTorres(config(provider, store));
+        await reopened.openStream(firstOptions).translate(recurring).result();
+        assert.equal(count(), 2);
+        await reopened.close();
+      }
+    }
+    await app.close();
+  }
+});
+
+test("failed cold leader releases the next request and a lone visible block runs", async () => {
+  const fake = fakeProvider();
+  fake.failures.push(new ProviderError("unavailable", "lost", false, 1));
+  const app = createTorres(config(fake.provider));
+  const job = app
+    .openStream({ ...streamOptions, wiki: longWiki })
+    .translate({ ...many, mode: "lazy" });
+  job.focus({ visible: [4] });
+  for await (const event of job) if (event.type === "idle") break;
+  assert.deepEqual(sentTo(fake.requests), [["Number 4."], ["Number 4."]]);
+  job.cancel();
   await app.close();
 });
