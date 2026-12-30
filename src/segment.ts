@@ -158,10 +158,10 @@ export function segment(text: string, options: { frontmatter?: boolean } = {}): 
     const source = unwrap(raw, quoted).trim();
     if (!hasProse(source)) return;
     const start = from + (raw.length - raw.trimStart().length);
-    const lineStart = Math.max(
-      text.lastIndexOf("\n", start - 1),
-      text.lastIndexOf("\r", start - 1),
-    );
+    // Not `lastIndexOf` for both: a document without "\r" would be read back to its start
+    // for every unit.
+    let lineStart = start - 1;
+    while (lineStart >= 0 && text[lineStart] !== "\n" && text[lineStart] !== "\r") lineStart--;
     units.push({
       index: units.length,
       kind,

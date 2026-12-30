@@ -243,3 +243,11 @@ test("a part of a document is assembled from the units inside it", () => {
     "# 标题",
   );
 });
+
+test("the time to segment grows with the document, not with its square", () => {
+  const text = "A paragraph with some words.\n\n".repeat(100_000);
+  const started = performance.now();
+  assert.equal(segment(text).length, 100_000);
+  // Reading back to the start for every unit takes several times longer.
+  assert.ok(performance.now() - started < 5_000);
+});
