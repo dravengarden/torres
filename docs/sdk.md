@@ -155,6 +155,7 @@ Prune a branch → 修剪树枝
 ````
 
 Use `keep` to copy a term unchanged. Use three columns, even for an empty note.
+Escape a literal pipe as `\|` in a cell. Fenced examples can contain headings.
 A malformed wiki raises an input error with the line number. The wiki has room for
 4,000 estimated tokens in the prefix. Extra terms travel only with matching blocks.
 The other sections must fit. Changing a translation affects only matching blocks.
@@ -166,10 +167,13 @@ caching is independent of the local translation memory.
 
 `newTerms` defaults to `"off"` because errors in meaning are still being checked.
 With `"first"`, one extra paid request can choose usual translations for up to 128
-terms found in at least three missing blocks. Blocks without candidates can proceed.
-A failure or refused reservation skips the step. Choices can vary with the sense of
-a sentence and never override wiki terms. They survive edits within the same owner,
-library, target and prompts. Erasing the library removes them.
+terms found in at least three missing blocks. Regular plurals share a choice with
+the singular. The model should skip ordinary words. Blocks without candidates can
+proceed. A failure or refused reservation skips the step. Choices can vary with
+the sense of a sentence and never override wiki terms. Skipped and rejected
+choices produce no hints. The SDK remembers all these decisions across edits
+within the same owner, library, target and prompts. Erasing the library removes
+them.
 
 ## Scope
 

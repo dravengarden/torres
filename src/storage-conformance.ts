@@ -21,7 +21,10 @@ export function storageConformance(factory: (now: () => number) => Storage | Pro
     assert.equal(await store.wikiDigest(entry.key), "d");
     await store.saveTranslation(s.owner, entry, from);
     assert.equal(await store.wikiDigest(entry.key), undefined);
-    const terms = new Map([["sample", "样本"]]);
+    const terms = new Map([
+      ["sample", "样本"],
+      ["ordinary", ""],
+    ]);
     await store.saveTerms(s, terms);
     for (const key of Object.keys(s))
       assert.equal((await store.chosenTerms({ ...s, [key]: "other" })).size, 0);

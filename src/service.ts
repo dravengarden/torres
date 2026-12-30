@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto";
-import { candidates, choices, termHints, termPrompt, type Settlement } from "./terms.ts";
+import {
+  candidates,
+  choices,
+  needsTerms,
+  termHints,
+  termPrompt,
+  type Settlement,
+  TERM_PROMPT_VERSION,
+} from "./terms.ts";
 import type { Wiki } from "./wiki.ts";
 import { alignEdits } from "./align.ts";
 import type { DegradedReason, ServiceEvent, ServiceUsage, Submission, UnitState } from "./api.ts";
@@ -64,7 +72,7 @@ interface Work {
   unit: PlanUnit;
   state: UnitState;
   previous?: { source: string; translation: string };
-  tries: number;
+  retry?: "batch" | "alone";
 }
 
 interface Plan {
@@ -97,7 +105,6 @@ const FIRST_TOKENS = 300;
 const FIRST_UNITS = 3;
 const BATCH_TOKENS = 1_000;
 const BATCH_UNITS = 64;
-const MAX_TRIES = 2;
 const MAX_PLANS = 500;
 const BREAKER_FAILURES = 3;
 const BREAKER_MS = 60_000;
@@ -107,7 +114,7 @@ const USAGE_DAYS = 30;
 const USAGE_REQUESTS = 50;
 export const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
 
-const fresh = (work: Work) => !work.state.generation && !work.tries;
+const fresh = (work: Work) => !work.state.generation && !work.retry;
 
 export class TranslationService {
   private readonly store: Storage;
@@ -247,19 +254,17 @@ export class TranslationService {
       if (translation !== undefined)
         return {
           unit,
-          tries: 0,
           state: { index, generation: 0, status: "verified", translation },
         };
       const old = edits.has(index) ? base!.units[edits.get(index)!]! : undefined;
       const before = old && stored.get(old.key);
       if (!old || before === undefined)
-        return { unit, tries: 0, state: { index, generation: 0, status: "waiting" } };
+        return { unit, state: { index, generation: 0, status: "waiting" } };
       // Old text may stand in only for the reader's own earlier revision, and
       // never when the obligation itself changed.
       const showable = base!.trusted && !keywordsChanged(old.source, unit.source);
       return {
         unit,
-        tries: 0,
         previous: { source: old.source, translation: before },
         state: {
           index,
@@ -297,7 +302,7 @@ export class TranslationService {
         library: input.library,
         targetLang: profile.targetLang,
         prompts: createHash("sha256")
-          .update(JSON.stringify([profile.styleRevision, profile.prompts]))
+          .update(JSON.stringify([profile.styleRevision, profile.prompts, TERM_PROMPT_VERSION]))
           .digest("hex"),
       };
       const chosen = await this.store.chosenTerms(scope).catch(() => undefined);
@@ -411,7 +416,7 @@ export class TranslationService {
     for (const index of new Set(indexes)) {
       const work = plan.work[index];
       if (!work || work.state.status === "translating") continue;
-      work.tries = 0;
+      delete work.retry;
       delete work.previous;
       this.update(plan, work, { status: "waiting" }, true);
     }
@@ -555,9 +560,9 @@ export class TranslationService {
       if (plan.cacheKey && this.warming.has(plan.cacheKey)) continue;
       const busy = plan.terms && this.settling.has(JSON.stringify(plan.terms.scope));
       const wanted = plan.work.flatMap((work, index) => {
-        if (busy && this.needsTerms(plan, work)) return [];
         const priority = work.state.status === "waiting" ? this.priority(plan, index) : undefined;
-        return priority === undefined ? [] : [{ work, priority }];
+        if (priority === undefined || (busy && this.needsTerms(plan, work))) return [];
+        return [{ work, priority }];
       });
       if (!wanted.length) continue;
       const priority = Math.min(...wanted.map((item) => item.priority));
@@ -571,6 +576,8 @@ export class TranslationService {
     const keys = new Set<string>();
     let tokens = 0;
     for (const { work } of best.wanted.toSorted((a, b) => a.priority - b.priority)) {
+      if (batch[0]?.retry === "alone") break;
+      if (batch.length && work.retry !== batch[0]!.retry) continue;
       if (keys.has(work.unit.key)) continue;
       if (batch.length && this.needsTerms(plan, batch[0]!) !== this.needsTerms(plan, work))
         continue;
@@ -579,8 +586,7 @@ export class TranslationService {
         ? [FIRST_TOKENS, background ? BATCH_UNITS : FIRST_UNITS]
         : [BATCH_TOKENS, BATCH_UNITS];
       if (batch.length && (tokens + size > maxTokens || batch.length >= maxUnits)) break;
-      // A repaired unit goes alone, so that its neighbours cannot confuse it.
-      if (batch.length && (work.tries || batch[0]!.tries)) break;
+
       keys.add(work.unit.key);
       batch.push(work);
       tokens += size;
@@ -589,19 +595,22 @@ export class TranslationService {
   }
 
   private needsTerms(plan: Plan, work: Work) {
-    if (!plan.terms?.pending.length) return false;
-    const source = work.unit.source.toLowerCase();
-    return plan.terms.pending.some(({ term }) => source.includes(term));
+    return !!plan.terms && needsTerms(work.unit.source, plan.terms.pending);
   }
 
   private startTerms(plan: Plan, terms: Settlement, account: Account) {
     const key = JSON.stringify(terms.scope);
     this.settling.add(key);
     account.running++;
+    let deferred = false;
     const task = this.choose(plan, terms)
       .catch(() => new Map<string, string>())
       .then((result) =>
         this.ordered(async () => {
+          if (result === undefined) {
+            deferred = true;
+            return;
+          }
           if (this.plans.get(plan.id) !== plan) return;
           if (result.size) await this.store.saveTerms(terms.scope, result);
           for (const other of this.plans.values()) {
@@ -614,7 +623,7 @@ export class TranslationService {
       )
       .catch(() => {})
       .finally(() => {
-        terms.pending = [];
+        if (!deferred) terms.pending = [];
         this.settling.delete(key);
         account.running--;
         this.schedule();
@@ -626,7 +635,12 @@ export class TranslationService {
   private async choose(plan: Plan, terms: Settlement) {
     const { profile, owner } = plan;
     const { price, model, effort, provider, account, limits, targetLang } = profile;
-    const request = termPrompt(terms.pending, targetLang, profile.wiki);
+    const request = termPrompt(
+      terms.pending,
+      targetLang,
+      profile.wiki,
+      profile.prompts?.translation,
+    );
     const prompt = estimateTokens(request.instructions + request.input) + 60;
     const reservedUsd =
       (prompt * Math.max(price.input, price.cacheWrite) + request.maxOutputTokens * price.output) /
@@ -636,11 +650,12 @@ export class TranslationService {
       { owner, account, model, units: 0, reservedUsd },
       limits,
     );
-    if (id === null) return empty;
     if (this.closed || this.plans.get(plan.id) !== plan || !plan.readers.size) {
-      await this.store.abandonAttempt(id, false);
-      return empty;
+      if (id !== null) await this.store.abandonAttempt(id, false);
+      // No provider call. A future reader of this plan can still settle these terms.
+      return undefined;
     }
+    if (id === null) return empty;
     let text = "";
     let started = true,
       settled = false;
@@ -654,7 +669,9 @@ export class TranslationService {
           await this.store.settleAttempt(id, event.usage, costUsd(event.usage, price));
           settled = true;
         }
-        return event.truncated ? empty : choices(text, terms.pending, targetLang);
+        return event.truncated
+          ? empty
+          : choices(text, terms.pending, targetLang, profile.wiki, profile.prompts?.translation);
       }
       return empty;
     } catch (error) {
@@ -806,10 +823,14 @@ export class TranslationService {
         path,
         ...(column ? { column } : {}),
         ...(rowLabel ? { rowLabel } : {}),
-        ...(work.previous && !work.tries ? { previous: work.previous } : {}),
+        ...(work.previous && !work.retry ? { previous: work.previous } : {}),
       };
     });
-    const hints = termHints(units.map((u) => u.source).join("\n"), profile.wiki, plan.terms);
+    const hints = termHints(
+      units.map((u) => u.source),
+      profile.wiki,
+      plan.terms,
+    );
     const prompt =
       estimateTokens(instructions(profile)) +
       estimateTokens(hints) +
@@ -873,9 +894,13 @@ export class TranslationService {
       everyone(i, act);
     };
     const retryOr =
-      (reason: string, status: "unverified" | "failed", translation?: string) =>
+      (reason: string, status: "unverified" | "failed", missing: boolean, translation?: string) =>
       (target: Plan, work: Work) => {
-        if (++work.tries < MAX_TRIES) return this.update(target, work, { status: "waiting" });
+        if (work.retry !== "alone") {
+          // Missing blocks get one grouped retry before the final isolated attempt.
+          work.retry = !work.retry && missing ? "batch" : "alone";
+          return this.update(target, work, { status: "waiting" });
+        }
         const state = { status, reason, ...(translation ? { translation } : {}) };
         for (const [key, entry] of this.rejected)
           if (entry.until <= this.now()) this.rejected.delete(key);
@@ -971,7 +996,15 @@ export class TranslationService {
             );
           } else {
             rejected.push(event.reason);
-            land(i, retryOr(event.reason, "unverified", event.translation ?? undefined));
+            land(
+              i,
+              retryOr(
+                event.reason,
+                "unverified",
+                event.translation === null,
+                event.translation ?? undefined,
+              ),
+            );
           }
         }
         account.failures = 0;
@@ -1004,7 +1037,7 @@ export class TranslationService {
           land(i, (target, work) =>
             blameless
               ? this.update(target, work, { status: "waiting" })
-              : retryOr(failure.message, "failed")(target, work),
+              : retryOr(failure.message, "failed", firstTextMs !== null)(target, work),
           ),
         );
       } finally {

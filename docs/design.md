@@ -68,9 +68,12 @@ marks the end of the instructions. One cold request starts first. Its first text
 or departure releases the other requests sharing that prefix. Providers can
 ignore the hint.
 
-Term selection counts each word or adjacent pair once per missing block and
-excludes protected text. The scheduler reserves a slot and a ledger attempt with
-zero translation blocks. Jobs with the same scope share choices after the save.
+Term selection folds regular plurals, counts each word or adjacent pair once
+per missing block and excludes protected text. The choosing prompt shares the
+translation prompt's rule for English terms, including custom wording. Empty
+choices record skipped or rejected entries without sending hints. The scheduler
+reserves a slot and a ledger attempt with zero translation blocks. Jobs with the
+same scope share choices after the save.
 Erasure and term writes use the same queue as translation saves.
 
 ## Checks
@@ -82,8 +85,10 @@ unverified. "Verified" means that these checks passed, not that a person read it
 For blocks up to 40 characters without protected text or numbers, the SDK and
 HTTP service stream drafts but wait for normal completion and a full sequence of
 ordered markers before verification. Missing, duplicate or reordered markers
-leave these blocks for individual retry. Other blocks can pass as soon as the
-next marker arrives.
+leave these blocks pending. Missing and held blocks retry together within the
+usual batch limits, then individually if still missing. A failed check goes
+straight to an individual retry. Other blocks can pass as soon as the next
+marker arrives.
 
 ## Scheduling
 

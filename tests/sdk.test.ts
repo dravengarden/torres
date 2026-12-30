@@ -618,7 +618,8 @@ test("shifted, reordered, truncated and interrupted short cells stay drafts unti
     const job = stream.translate(doc);
     const events = await collect(job);
     assert.ok(events.some((e) => e.type === "delta" && e.text.includes("错位")));
-    assert.equal(calls, 4);
+    assert.equal(calls, 2);
+    assert.deepEqual(sentTo(fake.requests), [["Red", "Green", "Blue"]]);
     assert.ok((await job.result()).complete);
     assert.doesNotMatch((await stream.lookup(doc)).text, /错位/);
     await app.close();
@@ -773,5 +774,221 @@ test("failed cold leader releases the next request and a lone visible block runs
   for await (const event of job) if (event.type === "idle") break;
   assert.deepEqual(sentTo(fake.requests), [["Number 4."], ["Number 4."]]);
   job.cancel();
+  await app.close();
+});
+
+test("a second incomplete batch falls back to isolated retries, failed checks go alone immediately", async () => {
+  const fake = fakeProvider();
+  const sent: string[][] = [];
+  const app = createTorres(
+    config({
+      ...fake.provider,
+      async *stream(req) {
+        const blocks = sentTo([req])[0]!;
+        sent.push(blocks);
+        if (blocks.length === 1) return yield* fake.provider.stream(req);
+        const code = /<<(\w+) 1>>/.exec(req.input)![1]!;
+        if (blocks.length === 3)
+          yield {
+            type: "delta",
+            text: `<<${code} 1>>\n错误\n<<${code} 2>>\n等待 9 秒\n<<${code} end>>`,
+          };
+        yield { type: "done", truncated: false, usage: null };
+      },
+    }),
+  );
+  const source = "Red\n\nWait 5 seconds.\n\nBlue";
+  const result = await app
+    .openStream(streamOptions)
+    .translate({ ...file, source })
+    .result();
+  assert.ok(result.complete);
+  assert.deepEqual(sent[0], source.split("\n\n"));
+  assert.deepEqual(
+    sent.filter((b) => b.length === 2),
+    [["Red", "Blue"]],
+  );
+  assert.deepEqual(
+    sent
+      .filter((b) => b.length === 1)
+      .flat()
+      .toSorted(),
+    source.split("\n\n").toSorted(),
+  );
+  await app.close();
+});
+
+test("wiki headings in fences and escaped table pipes are literal", async () => {
+  const fake = fakeProvider(),
+    app = createTorres(config(fake.provider));
+  const examples = [
+    "## Examples",
+    "````md",
+    "# Title",
+    "```",
+    "## Terms",
+    "````",
+    "~~~",
+    "# Other",
+    "~~~",
+  ].join("\n");
+  const stream = app.openStream({
+    ...streamOptions,
+    wiki: table + "|cat\\|dog|猫\\|狗|left \\| right|\n" + examples + "\n## Style\nBrief.",
+  });
+  assert.ok((await stream.translate(file).result()).complete);
+  const prefix = fake.requests[0]!.instructions;
+  assert.ok(prefix.includes(examples));
+  assert.ok(prefix.includes("cat|dog → 猫|狗 (left | right)"));
+  assert.ok(prefix.includes("## Style\nBrief."));
+  await app.close();
+});
+
+test("a withdrawn term reservation preserves candidates for the next reader of the plan", async () => {
+  const reserved = Promise.withResolvers<void>(),
+    resume = Promise.withResolvers<void>();
+  class Delayed extends MemoryStore {
+    override async startAttempt(...args: Parameters<MemoryStore["startAttempt"]>) {
+      const id = await super.startAttempt(...args);
+      if (!args[0].units) {
+        reserved.resolve();
+        await resume.promise;
+      }
+      return id;
+    }
+  }
+  const { provider, fake, count, release } = termProvider();
+  const app = createTorres(config(provider, new Delayed()));
+  const stream = app.openStream(firstOptions);
+  const doc = { ...file, source: "Branch alpha.\n\nBranch beta.\n\nBranch gamma." };
+  const job = stream.translate(doc);
+  await reserved.promise;
+  job.cancel();
+  await assert.rejects(job.result(), typed("cancelled"));
+  resume.resolve();
+  await tick();
+  assert.equal(count(), 0);
+  assert.equal((await app.usage()).recent[0]!.state, "refused");
+  release.resolve();
+  assert.ok((await stream.translate(doc).result()).complete);
+  assert.equal(count(), 1);
+  assert.match(fake.requests[0]!.input, /branch → 分支/);
+  await app.close();
+});
+
+test("choices fold plurals, share translation rules and remember skipped and rejected rows", async (t) => {
+  const storage = join(temp(t), "choices.db");
+  const fake = fakeProvider();
+  const prompts: string[] = [];
+  const lists: string[][] = [];
+  const answers = new Map([
+    ["block", "块"],
+    ["category", "类别"],
+    ["read", "skip"],
+    ["text", "服务方"],
+    ["token", "令牌"],
+    ["sample", "bad!"],
+  ]);
+  const provider: Provider = {
+    ...fake.provider,
+    async *stream(req) {
+      if (!req.input.startsWith("[")) return yield* fake.provider.stream(req);
+      prompts.push(req.instructions);
+      const rows = JSON.parse(req.input) as [number, string, string][];
+      lists.push(rows.map((r) => r[1]));
+      yield {
+        type: "delta",
+        text: rows.map(([id, term]) => id + "|" + answers.get(term)).join("\n"),
+      };
+      yield { type: "done", usage: null, truncated: false };
+    },
+  };
+  const options = { ...firstOptions, wiki: table + "|provider|服务方||" };
+  const doc = (revision: number) => ({
+    ...file,
+    revision,
+    source: ["Block, categories", "Blocks, category", "Blocks, categories"]
+      .map((s, i) => s + ", read, text, token, sample, " + (i + revision * 3) + ".")
+      .join("\n\n"),
+  });
+  const start = () => createTorres(config(provider, storage));
+  const app = start();
+  const stream = app.openStream(options);
+  assert.ok((await stream.translate(doc(1)).result()).complete);
+  assert.deepEqual(lists[0]!.toSorted(), [...answers.keys()].toSorted());
+  const rule =
+    "- Keep product names and terms that engineers normally say in English, such as commit, worktree, token and API.";
+  assert.ok(prompts[0]!.includes(rule));
+  assert.ok(fake.requests[0]!.instructions.includes(rule));
+  assert.match(prompts[0]!, /concept in these documents or has several plausible translations/);
+  assert.match(prompts[0]!, /skip for ordinary words, verbs, adjectives and adverbs/);
+  assert.match(prompts[0]!, /skip, keep or 1 to 20 Chinese characters/);
+  await app.close();
+
+  const reopened = start();
+  const again = reopened.openStream(options);
+  await again.translate(doc(2)).result();
+  assert.equal(prompts.length, 1);
+  for (const source of ["Block, category.", "Blocks, categories."]) {
+    await again.translate({ ...file, source }).result();
+    const input = fake.requests.at(-1)!.input;
+    assert.match(input, /block → 块/);
+    assert.match(input, /category → 类别/);
+  }
+  await again.translate({ ...file, source: "Read, text, token, sample." }).result();
+  assert.doesNotMatch(fake.requests.at(-1)!.input, /Usual translations|服务方|令牌|skip|bad!/);
+  const updated = reopened.openStream({ ...options, wiki: options.wiki + "\n|read|读||" });
+  await updated.translate({ ...file, source: "Read." }).result();
+  assert.match(fake.requests.at(-1)!.instructions, /read → 读/);
+  const translation = "Translate token as 令牌.";
+  const custom = reopened.openStream({ ...options, prompts: { translation } });
+  await custom.translate(doc(3)).result();
+  assert.equal(prompts.length, 2);
+  for (const instructions of [prompts[1]!, fake.requests.at(-1)!.instructions]) {
+    assert.ok(instructions.includes(translation));
+    assert.ok(!instructions.includes(rule));
+  }
+  assert.match(fake.requests.at(-1)!.input, /token → 令牌/);
+  await reopened.erase(options.library);
+  await again.translate(doc(4)).result();
+  assert.equal(prompts.length, 3);
+  assert.deepEqual(lists[2], lists[0]);
+  await reopened.close();
+});
+
+test("ten held cells from an incomplete reply share a single retry", async () => {
+  const fake = fakeProvider();
+  const batches: string[][] = [];
+  const app = createTorres(
+    config({
+      ...fake.provider,
+      async *stream(req) {
+        const blocks = sentTo([req])[0]!;
+        batches.push(blocks);
+        if (batches.length !== 2) return yield* fake.provider.stream(req);
+        const code = /<<(\w+) 1>>/.exec(req.input)![1]!;
+        yield {
+          type: "delta",
+          text:
+            blocks
+              .slice(1)
+              .map((_, i) => `<<${code} ${i + 1}>>\n错位\n`)
+              .join("") + `<<${code} end>>`,
+        };
+        yield { type: "done", truncated: false, usage: null };
+      },
+    }),
+  );
+  const labels = "Red Blue Green Pink Gray White Black Gold Silver Cyan Brown Orange Purple".split(
+    " ",
+  );
+  const source = "|" + labels.join("|") + "|\n|" + "---|".repeat(labels.length);
+  const result = await app
+    .openStream(streamOptions)
+    .translate({ ...file, source })
+    .result();
+  assert.ok(result.complete);
+  assert.doesNotMatch(result.text, /错位/);
+  assert.deepEqual(batches, [labels.slice(0, 3), labels.slice(3), labels.slice(3)]);
   await app.close();
 });

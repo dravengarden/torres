@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { GlossaryEntry } from "./key.ts";
-import { estimateTokens } from "./segment.ts";
+import { estimateTokens, parseFragment } from "./segment.ts";
 
 export interface Wiki {
   prefix: string;
@@ -12,6 +12,27 @@ export interface Wiki {
 function check(ok: unknown, line: number, reason: string): asserts ok {
   if (!ok) throw new Error(`Invalid wiki at line ${line}: ${reason}`);
 }
+function tableCells(row: string) {
+  const cells: string[] = [];
+  let cell = "";
+  const line = row.trim();
+  for (let i = line.startsWith("|") ? 1 : 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "\\" && line[i + 1] === "|") {
+      cell += "|";
+      i++;
+    } else if (ch === "\\" && line[i + 1] === "\\") {
+      cell += "\\\\";
+      i++;
+    } else if (ch === "|") {
+      cells.push(cell.trim());
+      cell = "";
+    } else cell += ch;
+  }
+  if (cell) cells.push(cell.trim());
+  return cells;
+}
+
 export function parseWiki(text: string, target: string): Wiki {
   check(typeof text === "string", 1, "expected text");
   const lines = text.split(/\r\n?|\n/).map((s) => s.trimEnd());
@@ -19,6 +40,9 @@ export function parseWiki(text: string, target: string): Wiki {
   const content = new Map<string, string[]>();
   const entries = new Map<string, GlossaryEntry>();
   const fields = new Set<string>();
+  // Let the Markdown parser distinguish real headings from examples inside fences.
+  const headings = new Set<number>();
+  let offset = 0;
   let section = "",
     front = true,
     table = 0,
@@ -26,6 +50,8 @@ export function parseWiki(text: string, target: string): Wiki {
   check(lines[0] === "---", 1, "expected front matter");
   for (const [i, line] of lines.entries()) {
     const n = i + 1;
+    const start = offset;
+    if (!front) offset += line.length + 1;
     check(line.isWellFormed() && !line.includes("\0"), n, "invalid character");
     if (!i) continue;
     if (!line) {
@@ -37,6 +63,8 @@ export function parseWiki(text: string, target: string): Wiki {
       if (line === "---") {
         check(fields.size === 2, n, "missing field");
         front = false;
+        for (const node of parseFragment(lines.slice(n).join("\n")))
+          if (node.name === "ATXHeading1" || node.name === "ATXHeading2") headings.add(node.from);
         continue;
       }
       const field = /^(torres-wiki|target):\s+(.+)$/.exec(line);
@@ -45,7 +73,7 @@ export function parseWiki(text: string, target: string): Wiki {
       check(field[2] === (field[1] === "target" ? target : "1"), n, "wrong version or target");
       continue;
     }
-    if (/^#{1,2}(?:\s|$)/.test(line)) {
+    if (headings.has(start)) {
       const name = /^##\s+(.+)$/.exec(line)?.[1];
       check(
         name && sections.includes(name) && !content.has(name),
@@ -62,11 +90,7 @@ export function parseWiki(text: string, target: string): Wiki {
       content.get(section)!.push(line);
       continue;
     }
-    const cells = line
-      .trim()
-      .replace(/^\||\|$/g, "")
-      .split("|")
-      .map((s) => s.trim());
+    const cells = tableCells(line);
     check(cells.length === 3, n, "expected three columns");
     const [term, value, note] = cells as [string, string, string];
     if (table === 0)
