@@ -5,7 +5,7 @@ import type { UnitKind } from "./segment.ts";
 export const PROMPT_VERSION = 2;
 
 export const englishExamples = ["commit", "worktree", "token", "API"] as const;
-export const KEEP_ENGLISH = `- Keep product names and terms that engineers normally say in English, such as ${englishExamples.slice(0, -1).join(", ")} and ${englishExamples.at(-1)}.`;
+export const englishTerms = `terms that engineers normally say in English, such as ${englishExamples.slice(0, -1).join(", ")} and ${englishExamples.at(-1)}`;
 
 export interface PromptUnit {
   kind: UnitKind;
@@ -61,7 +61,7 @@ export function instructions(style: Style): string {
           "- Keep Markdown emphasis, links and line breaks. Add no headings, list markers or notes.",
           "- Translate the whole meaning, including every condition, exception and negation. Do not summarize.",
           "- Write natural, concise technical prose. Put a space between Chinese and Latin text.",
-          KEEP_ENGLISH,
+          `- Keep product names and ${englishTerms}.`,
           "- When an earlier version is given, change its translation only where the source changed, and keep its wording elsewhere. The new source always decides the meaning.",
         ]
       : [style.prompts.translation]),

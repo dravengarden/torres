@@ -1,10 +1,9 @@
 import { SHORT_CHARS } from "./key.ts";
-import { protectedText } from "./protected.ts";
 import { randomBytes } from "node:crypto";
 import { instructions, type PromptUnit, ReplyReader, requestInput, type Style } from "./prompt.ts";
 import type { Effort, Provider, Usage } from "./provider.ts";
 import { estimateTokens } from "./segment.ts";
-import { rejection } from "./validate.ts";
+import { validate } from "./validate.ts";
 
 export interface BatchUnit extends PromptUnit {
   id: string;
@@ -46,29 +45,25 @@ export async function* translateBatch(
   const code = randomBytes(3).toString("hex");
   const reader = new ReplyReader(code, units.length);
   const open = new Set(units.keys());
-  const settle = (index: number, translation: string): BatchEvent => {
+  const held = new Map<number, string>();
+  let shifted = false;
+  function* receive(index: number, translation: string): Generator<BatchEvent> {
     const unit = units[index]!;
-    open.delete(index);
+    const check = validate(unit.kind, unit.source, translation, style.targetLang);
+    shifted ||= check.anchorMismatch;
     const unchanged =
       unit.previous &&
       unit.previous.translation.trim() === translation &&
       unit.previous.source.replace(/\s+/g, "") !== unit.source.replace(/\s+/g, "");
-    const reason = unchanged
-      ? "the translation ignores the change"
-      : rejection(unit.kind, unit.source, translation, style.targetLang);
-    return reason
+    const reason = unchanged ? "the translation ignores the change" : check.reason;
+    if (!reason && unit.source.length <= SHORT_CHARS && check.unprotected) {
+      held.set(index, translation);
+      return;
+    }
+    open.delete(index);
+    yield reason
       ? { type: "unverified", id: unit.id, translation, reason }
       : { type: "verified", id: unit.id, translation };
-  };
-  const held = new Map<number, string>();
-  function* receive(index: number, text: string): Generator<BatchEvent> {
-    const { source } = units[index]!;
-    if (
-      source.length <= SHORT_CHARS &&
-      Object.values(protectedText(source)).every((parts) => !parts.length)
-    )
-      held.set(index, text);
-    else yield settle(index, text);
   }
   const tail = new AbortController();
   const stream = route.provider.stream({
@@ -102,7 +97,11 @@ export async function* translateBatch(
           for (const reply of reader.finish()) {
             if (reply.type === "block") yield* receive(reply.index, reply.text);
           }
-          if (reader.complete) for (const [index, text] of held) yield settle(index, text);
+          if (reader.complete && !shifted)
+            for (const [index, translation] of held) {
+              open.delete(index);
+              yield { type: "verified", id: units[index]!.id, translation };
+            }
         }
         break;
       }
@@ -139,6 +138,10 @@ export async function* translateBatch(
       type: "unverified",
       id: units[index]!.id,
       translation: null,
-      reason: truncated ? "the reply was cut off" : "missing from the reply",
+      reason: truncated
+        ? "the reply was cut off"
+        : shifted && held.has(index)
+          ? "possible block shift"
+          : "missing from the reply",
     };
 }

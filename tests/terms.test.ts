@@ -31,7 +31,7 @@ test("term frequency counts distinct missing blocks and excludes protected and k
     choices("1|果\n2|keep\n3|bad!\n4|果\n4|果\n129|果", many.slice(0, 4), "zh-CN"),
     new Map([
       [many[0]!.term, "果"],
-      [many[1]!.term, many[1]!.term],
+      [many[1]!.term, ""],
       [many[2]!.term, ""],
       [many[3]!.term, ""],
     ]),

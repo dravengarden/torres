@@ -14,7 +14,8 @@ verify` before a commit.
   in `terms.ts`. Only matching wiki terms affect translation keys. Preserve old SQLite
   tables and use separate tables for wiki provenance and choices.
 - Short unprotected blocks stay drafts until the complete ordered reply ends normally.
-  Keep this rule in the shared batch translator.
+  A mismatch in code, links, identifiers or numbers anywhere in the batch also
+  prevents their verification. Keep this rule in the shared batch translator.
 - Telemetry has no document text, paths or user IDs. Labels come from fixed sets.
 - Every request to a provider goes through `Storage.startAttempt`. An attempt whose result
   is unknown counts in full and is never repeated after a restart.
