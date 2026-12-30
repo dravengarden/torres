@@ -62,7 +62,7 @@ interface Work {
   unit: PlanUnit;
   state: UnitState;
   previous?: { source: string; translation: string };
-  retry?: "batch" | "alone";
+  retry?: "batch" | "group" | "alone";
 }
 
 interface Plan {
@@ -548,7 +548,7 @@ export class TranslationService {
     const keys = new Set<string>();
     let tokens = 0;
     for (const { work } of best.wanted.toSorted((a, b) => a.priority - b.priority)) {
-      if (batch[0]?.retry === "alone") break;
+      if (batch[0]?.retry === "alone" || (batch[0]?.retry === "group" && batch.length >= 8)) break;
       if (batch.length && work.retry !== batch[0]!.retry) continue;
       if (keys.has(work.unit.key)) continue;
       const size = estimateTokens(work.unit.source);
@@ -771,8 +771,8 @@ export class TranslationService {
       (reason: string, status: "unverified" | "failed", missing: boolean, translation?: string) =>
       (target: Plan, work: Work) => {
         if (work.retry !== "alone") {
-          // Missing blocks get one grouped retry before the final isolated attempt.
-          work.retry = !work.retry && missing ? "batch" : "alone";
+          if (!missing || work.retry === "group") work.retry = "alone";
+          else work.retry = work.retry === "batch" ? "group" : "batch";
           return this.update(target, work, { status: "waiting" });
         }
         const state = { status, reason, ...(translation ? { translation } : {}) };

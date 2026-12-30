@@ -79,7 +79,8 @@ ordered markers before verification. Missing, duplicate or reordered markers
 leave these blocks pending. Even with every marker present, a mismatch in code,
 links, identifiers or numbers anywhere in the reply can mean the text shifted.
 In that case the held blocks retry together, just like missing blocks, within
-the usual batch limits. A second incomplete reply leads to individual retries.
+the usual batch limits. After a second incomplete reply they retry in groups
+of at most eight, then individually.
 The block that failed a check goes straight to an individual retry. Other blocks
 can pass as soon as the next marker arrives.
 

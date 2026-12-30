@@ -639,7 +639,7 @@ test("failed cold leader releases the next request and a lone visible block runs
   await app.close();
 });
 
-test("a second incomplete batch falls back to isolated retries, failed checks go alone immediately", async () => {
+test("a third incomplete batch falls back to isolated retries, failed checks go alone immediately", async () => {
   const fake = fakeProvider();
   const sent: string[][] = [];
   const app = createTorres(
@@ -668,7 +668,10 @@ test("a second incomplete batch falls back to isolated retries, failed checks go
   assert.deepEqual(sent[0], source.split("\n\n"));
   assert.deepEqual(
     sent.filter((b) => b.length === 2),
-    [["Red", "Blue"]],
+    [
+      ["Red", "Blue"],
+      ["Red", "Blue"],
+    ],
   );
   assert.deepEqual(
     sent
@@ -703,6 +706,33 @@ test("wiki headings in fences and escaped table pipes are literal", async () => 
   assert.ok(prefix.includes(examples));
   assert.ok(prefix.includes("cat|dog → 猫|狗 (left | right)"));
   assert.ok(prefix.includes("## Style\nBrief."));
+  await app.close();
+});
+
+test("two incomplete replies for 64 table cells need only eight more requests", async () => {
+  const fake = fakeProvider();
+  const sizes: number[] = [];
+  const app = createTorres(
+    config({
+      ...fake.provider,
+      async *stream(req) {
+        sizes.push(sentTo([req])[0]!.length);
+        if (sizes.length > 2) return yield* fake.provider.stream(req);
+        const code = /<<(\w+) 1>>/.exec(req.input)![1]!;
+        yield { type: "delta", text: `<<${code} 1>>\n错位\n<<${code} end>>` };
+        yield { type: "done", truncated: false, usage: null };
+      },
+    }),
+  );
+  const labels = Array.from({ length: 64 }, (_, i) => "Cell" + String.fromCharCode(0x4e00 + i));
+  const source = "|" + labels.join("|") + "|\n|" + "---|".repeat(labels.length);
+  const result = await app
+    .openStream(streamOptions)
+    .translate({ ...file, source, mode: "prefetch" })
+    .result();
+  assert.ok(result.complete);
+  assert.doesNotMatch(result.text, /错位/);
+  assert.deepEqual(sizes, [64, 64, ...Array(8).fill(8)]);
   await app.close();
 });
 
