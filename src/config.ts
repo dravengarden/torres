@@ -1,7 +1,7 @@
 import { BlockList, isIPv4 } from "node:net";
 import { isAbsolute } from "node:path";
 import type { Effort, Price } from "./provider.ts";
-import type { Limits } from "./store.ts";
+import type { Limits } from "./storage.ts";
 
 /** Settings of the server. They hold no secret, only the paths of the files that do. */
 export interface Config {

@@ -12,7 +12,7 @@ verify` before a commit.
 - The prompt prefix must stay the same for every request of a profile. Put data that
   varies in `requestInput`.
 - Telemetry has no document text, paths or user IDs. Labels come from fixed sets.
-- Every request to a provider goes through `Store.startAttempt`. An attempt whose result
+- Every request to a provider goes through `Storage.startAttempt`. An attempt whose result
   is unknown counts in full and is never repeated after a restart.
 - `api.ts`, `client.ts`, `compose.ts`, `sse.ts` and `viewport.ts` must run in a browser:
   no `node:` imports, and no imports from other modules. Projects copy these files.

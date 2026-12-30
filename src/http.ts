@@ -190,7 +190,7 @@ export function createHandler(options: HttpOptions): RequestListener {
         typeof body.focus === "object" && body.focus !== null
           ? focusOf(body.focus as Record<string, unknown>)
           : undefined;
-      const { plan, units, ...rest } = service.submit(owner, profile, input);
+      const { plan, units, ...rest } = await service.submit(owner, profile, input);
       if (focus) service.focus(owner, rest.id, focus.reader, focus);
       const visible = new Set([...(focus?.visible ?? []), ...(focus?.nearby ?? [])]);
       return reply(response, 200, {
@@ -208,10 +208,10 @@ export function createHandler(options: HttpOptions): RequestListener {
       });
     }
     if (pathname === "/v1/usage" && request.method === "GET")
-      return reply(response, 200, service.usage(profile));
+      return reply(response, 200, await service.usage(profile));
     if (pathname === "/v1/documents" && request.method === "DELETE") {
       const library = text(Object.fromEntries(searchParams), "library", 500);
-      if (service.erase(owner, library)) return reply(response, 204);
+      if (await service.erase(owner, library)) return reply(response, 204);
       throw new RequestError(503, "the text is not erased from disk yet; repeat the request");
     }
     const match = /^\/v1\/translations\/([0-9a-f]{32})(?:\/(events|focus|retranslate))?$/.exec(

@@ -26,8 +26,21 @@ it came from. If the pairing is ambiguous, the block is translated afresh. The p
 translation is shown to a reader only when it comes from the reader's own earlier
 version, and never when an RFC 2119 word changed.
 
-[`store.ts`](../src/store.ts) keeps this in SQLite with two versions per lineage. When
-space runs out, text that no known version uses goes first.
+[`Storage`](../src/storage.ts) is asynchronous. The service uses
+[`Store`](../src/store.ts) with the existing SQLite schema and keys.
+[`MemoryStore`](../src/memory.ts) keeps the same data until closed and measures size
+by its UTF-8 JSON representation. Both keep two versions per lineage. When space runs
+out, text that no known version uses goes first.
+
+To test another implementation, import [`storageConformance`](../src/storage-conformance.ts)
+in a Node test and call `storageConformance(now => new MyStore(now))`. Each call to
+the factory must return a fresh store using the supplied clock. It may return a promise.
+The caller owns the store. Await `service.close()` before `store.close()`.
+
+`submit`, `erase` and `usage` return promises. Submissions, verified saves and erasure
+run in order so a pending write cannot restore an erased library. Provider calls run
+outside that queue. Erasure removes listeners and drops the erased plan from every
+shared request. A result is announced only after its save succeeds.
 
 ## Prompt
 
@@ -48,9 +61,13 @@ unverified. "Verified" means that these checks passed, not that a person read it
 rest of an open document, then prefetched documents. The first request of a document is
 small, so that the first screen settles soon. Two readers of one block share a request.
 
-A request is recorded with its worst-case cost before it is sent. If its outcome is never
-known, it counts in full and is not repeated after a restart. Repeated failures pause the
-account.
+Selection claims a batch before any storage read. Each account prepares one batch at
+a time, then frees preparation for the next while the provider streams. Focus changes
+affect queued work. A retry during reservation invalidates the older generation.
+
+Checking both limits and reserving the worst-case cost is one atomic storage operation.
+A request with an unknown outcome counts in full and is never repeated automatically
+after a restart. Repeated failures pause the account.
 
 ## Reading
 

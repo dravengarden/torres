@@ -78,7 +78,7 @@ async function setup() {
         server.close();
       }
       await service.close();
-      store.close();
+      await store.close();
       rmSync(directory, { recursive: true });
     },
   };

@@ -1,50 +1,19 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { UsageDay, UsageRequest } from "./api.ts";
 import type { Usage } from "./provider.ts";
+import type {
+  Storage,
+  Attempt,
+  StoredTranslation,
+  Provenance,
+  DocumentIdentity,
+  VersionInput,
+  BaseVersion,
+  Limits,
+} from "./storage.ts";
 
 const DAY = 86_400_000;
 const SQLITE_BUSY = 5;
-
-export interface StoredTranslation {
-  key: string;
-  source: string;
-  translation: string;
-}
-
-export interface Provenance {
-  provider: string;
-  model: string;
-  effort: string;
-  promptVersion: number;
-}
-
-export interface DocumentIdentity {
-  owner: string;
-  library: string;
-  path: string;
-  targetLang: string;
-}
-
-export interface VersionInput {
-  /** A line of revisions, such as one worktree. */
-  lineage: string;
-  /** Sortable within the lineage; an older one never becomes its head. */
-  revision: number;
-  digest: string;
-  units: readonly { key: string; kind: string; source: string }[];
-}
-
-export interface BaseVersion {
-  /** Whether the reader may see its text: it is an earlier revision of the same
-   * lineage, not merely a similar document. */
-  trusted: boolean;
-  units: { key: string; kind: string; source: string }[];
-}
-
-export interface Limits {
-  dailyUsd: number;
-  monthlyUsd: number;
-}
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS translations (
@@ -111,7 +80,7 @@ const startOfMonth = (now: number) => {
   return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
 };
 
-export class Store {
+export class Store implements Storage {
   private readonly db: DatabaseSync;
   private readonly statements = new Map<string, StatementSync>();
   private readonly now: () => number;
@@ -132,7 +101,7 @@ export class Store {
     );
   }
 
-  close() {
+  async close() {
     this.db.close();
   }
 
@@ -154,7 +123,7 @@ export class Store {
     }
   }
 
-  translations(keys: Iterable<string>): Map<string, string> {
+  async translations(keys: Iterable<string>): Promise<Map<string, string>> {
     const now = this.now();
     const found = new Map<string, string>();
     const read = this.sql("SELECT translation, used_at FROM translations WHERE key = ?");
@@ -171,7 +140,7 @@ export class Store {
     return found;
   }
 
-  saveTranslation(owner: string, entry: StoredTranslation, from: Provenance) {
+  async saveTranslation(owner: string, entry: StoredTranslation, from: Provenance) {
     const now = this.now();
     this.sql(
       `INSERT INTO translations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -195,7 +164,10 @@ export class Store {
 
   /** The best earlier version to translate against: the same lineage's newest
    * other revision, else the version of the document that shares most units. */
-  baseFor(document: DocumentIdentity, version: VersionInput): BaseVersion | undefined {
+  async baseFor(
+    document: DocumentIdentity,
+    version: VersionInput,
+  ): Promise<BaseVersion | undefined> {
     const versions = this.sql(
       `SELECT v.id, v.lineage FROM versions v JOIN documents d ON d.id = v.document_id
        WHERE d.owner = ? AND d.library = ? AND d.path = ? AND d.target_lang = ?
@@ -233,7 +205,7 @@ export class Store {
   }
 
   /** Remembers a version and keeps two per lineage. */
-  saveVersion(document: DocumentIdentity, version: VersionInput) {
+  async saveVersion(document: DocumentIdentity, version: VersionInput) {
     const now = this.now();
     this.transaction(() => {
       const { id } = this.sql(
@@ -267,7 +239,7 @@ export class Store {
    * that no remaining version uses: nothing links those of older versions to a
    * library. Returns whether the text has also left the write-ahead log, and false
    * when another connection holds the database. */
-  erase(owner: string, library: string): boolean {
+  async erase(owner: string, library: string): Promise<boolean> {
     try {
       this.transaction(() => {
         this.sql("DELETE FROM documents WHERE owner = ? AND library = ?").run(owner, library);
@@ -284,7 +256,11 @@ export class Store {
   }
 
   /** What an account has spent or may still have to pay. */
-  spent(account: string): { dayUsd: number; monthUsd: number } {
+  async spent(account: string) {
+    return this.readSpent(account);
+  }
+
+  private readSpent(account: string): { dayUsd: number; monthUsd: number } {
     const now = this.now();
     const since = (start: number) =>
       Number(
@@ -297,11 +273,11 @@ export class Store {
   }
 
   /** An account's requests by UTC day, and the newest ones. */
-  usage(
+  async usage(
     account: string,
     days: number,
     newest: number,
-  ): { days: UsageDay[]; recent: UsageRequest[] } {
+  ): Promise<{ days: UsageDay[]; recent: UsageRequest[] }> {
     const now = this.now();
     const since = now - (now % DAY) - (days - 1) * DAY;
     const byDay = this.sql(
@@ -347,18 +323,9 @@ export class Store {
   }
 
   /** Reserves the worst case before the call, or returns null at a limit. */
-  startAttempt(
-    attempt: {
-      owner: string;
-      account: string;
-      model: string;
-      units: number;
-      reservedUsd: number;
-    },
-    limits: Limits,
-  ): number | null {
+  async startAttempt(attempt: Attempt, limits: Limits): Promise<number | null> {
     return this.transaction(() => {
-      const { dayUsd, monthUsd } = this.spent(attempt.account);
+      const { dayUsd, monthUsd } = this.readSpent(attempt.account);
       if (
         dayUsd + attempt.reservedUsd > limits.dailyUsd ||
         monthUsd + attempt.reservedUsd > limits.monthlyUsd
@@ -379,7 +346,7 @@ export class Store {
     });
   }
 
-  settleAttempt(id: number, usage: Usage, usd: number) {
+  async settleAttempt(id: number, usage: Usage, usd: number) {
     this.sql(
       `UPDATE attempts SET state = 'settled', usd = ?, input = ?, cached_input = ?, output = ?,
          reasoning = ?, finished_at = ? WHERE id = ?`,
@@ -388,7 +355,7 @@ export class Store {
 
   /** Ends an attempt without reported usage. It counts in full, unless the
    * provider certainly did no work. */
-  abandonAttempt(id: number, started: boolean) {
+  async abandonAttempt(id: number, started: boolean) {
     this.sql("UPDATE attempts SET state = ?, finished_at = ? WHERE id = ?").run(
       started ? "unknown" : "not_started",
       this.now(),
@@ -396,7 +363,11 @@ export class Store {
     );
   }
 
-  sizeBytes(): number {
+  async sizeBytes() {
+    return this.readSizeBytes();
+  }
+
+  private readSizeBytes(): number {
     const pragma = (name: string) => Number(Object.values(this.sql(`PRAGMA ${name}`).get()!)[0]);
     return (pragma("page_count") - pragma("freelist_count")) * pragma("page_size");
   }
@@ -404,7 +375,7 @@ export class Store {
   /** Forgets what nobody has used for long, then, above 90% of the cap, the
    * least recently used until 80%. `busy` documents (`library\0path`) stay.
    * Returns whether the cap holds. */
-  collect(capBytes: number, busy: ReadonlySet<string> = new Set()): boolean {
+  async collect(capBytes: number, busy: ReadonlySet<string> = new Set()): Promise<boolean> {
     const now = this.now();
     this.transaction(() => {
       this.sql("DELETE FROM versions WHERE seen_at < ?").run(now - 90 * DAY);
@@ -417,19 +388,19 @@ export class Store {
          ORDER BY used_at LIMIT ?)`,
     );
     while (unreferenced.run(now - 90 * DAY, 1_000).changes);
-    if (this.sizeBytes() <= capBytes * 0.9) return true;
+    if (this.readSizeBytes() <= capBytes * 0.9) return true;
     const low = capBytes * 0.8;
     const drain = () => {
-      while (this.sizeBytes() > low && unreferenced.run(now + 1, 500).changes);
+      while (this.readSizeBytes() > low && unreferenced.run(now + 1, 500).changes);
     };
     drain();
     const oldest = this.sql("SELECT id, library, path FROM documents ORDER BY opened_at").all();
     for (const row of oldest) {
-      if (this.sizeBytes() <= low) break;
+      if (this.readSizeBytes() <= low) break;
       if (busy.has(`${row.library}\0${row.path}`)) continue;
       this.sql("DELETE FROM documents WHERE id = ?").run(Number(row.id));
       drain();
     }
-    return this.sizeBytes() <= capBytes;
+    return this.readSizeBytes() <= capBytes;
   }
 }

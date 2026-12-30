@@ -11,6 +11,7 @@ import { createHandler } from "../src/http.ts";
 import { type ModelRequest, type Provider, ProviderError, type Usage } from "../src/provider.ts";
 import { type Profile, TranslationService } from "../src/service.ts";
 import { sseJson } from "../src/sse.ts";
+import { MemoryStore } from "../src/memory.ts";
 import { Store } from "../src/store.ts";
 
 interface StreamEvent {
@@ -89,7 +90,11 @@ const P = Array.from(
 test("the screen comes first in a small request, then what is near, then the rest", async () => {
   const fake = fakeProvider();
   const service = new TranslationService(new Store(":memory:"));
-  const { id, units } = service.submit("o", profile(fake.provider), document(paragraphs(...P)));
+  const { id, units } = await service.submit(
+    "o",
+    profile(fake.provider),
+    document(paragraphs(...P)),
+  );
   assert.equal(
     units.every((unit) => unit.status === "waiting"),
     true,
@@ -120,7 +125,7 @@ test("the screen comes first in a small request, then what is near, then the res
 test("scrolling replaces queued work, lazy documents stop, and a closed reader stops the rest", async () => {
   const fake = fakeProvider({ hold: true });
   const service = new TranslationService(new Store(":memory:"));
-  const { id } = service.submit(
+  const { id } = await service.submit(
     "o",
     profile(fake.provider),
     document(paragraphs(...P), { mode: "lazy" }),
@@ -147,7 +152,7 @@ test("an edit sends only the changed unit with its old text, and a changed oblig
   const store = new Store(":memory:");
   const service = new TranslationService(store);
   const rule = "The client MUST NOT send the token in a query string.";
-  const first = service.submit(
+  const first = await service.submit(
     "o",
     profile(fake.provider),
     document(paragraphs(P[0]!, P[1]!, rule)),
@@ -156,7 +161,7 @@ test("an edit sends only the changed unit with its old text, and a changed oblig
   await settle();
   const count = fake.requests.length;
   const edited = P[1]!.replace("a few plain words", "some plain words");
-  const second = service.submit(
+  const second = await service.submit(
     "o",
     profile(fake.provider),
     document(paragraphs("New.", P[0]!, edited, rule.replace(" NOT", "")), { revision: 2 }),
@@ -171,7 +176,7 @@ test("an edit sends only the changed unit with its old text, and a changed oblig
     ],
   );
   // Another branch: the old text helps the model but is not this reader's.
-  const branch = service.submit(
+  const branch = await service.submit(
     "o",
     profile(fake.provider),
     document(paragraphs(P[0]!, edited), { lineage: "branch" }),
@@ -189,12 +194,12 @@ test("two readers of the same text pay once, and owners stay apart", async () =>
   const fake = fakeProvider({ hold: true });
   const service = new TranslationService(new Store(":memory:"));
   const shared = profile(fake.provider, { concurrency: 4 });
-  const open = (owner: string, path: string) => {
-    const { id } = service.submit(owner, shared, document(P[0]!, { path }));
+  const open = async (owner: string, path: string) => {
+    const { id } = await service.submit(owner, shared, document(P[0]!, { path }));
     service.focus(owner, id, "r", look([0]));
     return () => service.subscribe(owner, id, () => {})!.snapshot.units[0]!.status;
   };
-  const states = [open("o", "a.md"), open("o", "b.md"), open("other", "a.md")];
+  const states = await Promise.all([open("o", "a.md"), open("o", "b.md"), open("other", "a.md")]);
   await settle();
   assert.equal(fake.requests.length, 2);
   fake.release();
@@ -212,13 +217,13 @@ test("a rejected unit is tried once more alone, is not stored, and is not paid f
   const fake = fakeProvider({ edit: (source) => source.replace("30", "20") });
   const store = new Store(":memory:");
   const service = new TranslationService(store);
-  const first = service.submit("o", profile(fake.provider), document(paragraphs(P[0]!, bad)));
+  const first = await service.submit("o", profile(fake.provider), document(paragraphs(P[0]!, bad)));
   service.focus("o", first.id, "r", look([0, 1]));
   await settle();
   assert.deepEqual(sentTo(fake.requests), [[P[0], bad], [bad]]);
   const state = () => service.subscribe("o", first.id, () => {})!.snapshot.units[1]!;
   assert.deepEqual([state().status, state().reason], ["unverified", "numbers: missing 30"]);
-  const next = service.submit(
+  const next = await service.submit(
     "o",
     profile(fake.provider),
     document(paragraphs(bad, "Added."), { revision: 2 }),
@@ -233,30 +238,11 @@ test("a rejected unit is tried once more alone, is not stored, and is not paid f
   await service.close();
 });
 
-test("limits count reservations and unknown attempts, survive a restart and end with the day", async () => {
-  let now = Date.UTC(2026, 11, 23, 12);
-  const store = new Store(":memory:", () => now);
-  const limits = { dailyUsd: 1, monthlyUsd: 1.5 };
-  const reserve = (reservedUsd: number) =>
-    store.startAttempt({ owner: "o", account: "k", model: "m", units: 1, reservedUsd }, limits);
-  const first = reserve(0.6)!;
-  assert.equal(reserve(0.6), null, "an outstanding reservation counts");
-  store.settleAttempt(first, USAGE, 0.1);
-  const second = reserve(0.6)!;
-  store.abandonAttempt(second, true);
-  assert.equal(reserve(0.6), null, "an unknown attempt counts in full");
-  store.abandonAttempt(reserve(0.2)!, false);
-  assert.ok(Math.abs(store.spent("k").dayUsd - 0.7) < 1e-9);
-  now += 86_400_000;
-  assert.ok(reserve(0.7));
-  assert.equal(reserve(0.2), null, "the month has its own limit");
-});
-
 test("a budget stop is reported once and spends nothing", async () => {
   const fake = fakeProvider();
   const service = new TranslationService(new Store(":memory:"));
   const poor = profile(fake.provider, { limits: { dailyUsd: 0.000001, monthlyUsd: 1 } });
-  const { id } = service.submit("o", poor, document(P[0]!));
+  const { id } = await service.submit("o", poor, document(P[0]!));
   const events: ServiceEvent[] = [];
   service.subscribe("o", id, (event) => events.push(event));
   service.focus("o", id, "r", look([0]));
@@ -274,7 +260,7 @@ test("a rejected key stops the account until someone retries, and keeps cached t
   const fake = fakeProvider();
   const service = new TranslationService(new Store(":memory:"));
   fake.failures.push(new ProviderError("authentication", "HTTP 401", false));
-  const { id } = service.submit("o", profile(fake.provider), document(paragraphs(...P)));
+  const { id } = await service.submit("o", profile(fake.provider), document(paragraphs(...P)));
   service.focus("o", id, "r", look([0]));
   await settle();
   const snapshot = () => service.subscribe("o", id, () => {})!.snapshot;
@@ -294,41 +280,20 @@ test("prefetch leaves one slot free and waits for readers", async () => {
   const service = new TranslationService(new Store(":memory:"));
   const two = profile(fake.provider, { concurrency: 2 });
   const long = P.map((text) => `${text} ${"More words follow here. ".repeat(40)}`.trim());
-  service.submit("o", two, document(paragraphs(...long), { path: "later.md", mode: "prefetch" }));
+  await service.submit(
+    "o",
+    two,
+    document(paragraphs(...long), { path: "later.md", mode: "prefetch" }),
+  );
   await settle();
   assert.equal(fake.requests.length, 1);
-  const { id } = service.submit("o", two, document(P[0]!));
+  const { id } = await service.submit("o", two, document(P[0]!));
   service.focus("o", id, "r", look([0]));
   await settle();
   assert.deepEqual(sentTo(fake.requests)[1], [P[0]]);
   const closing = service.close();
   while (fake.requests.length && (await Promise.race([closing.then(() => true), tick()])) !== true)
     fake.release();
-});
-
-test("eviction keeps text that a document still uses until space runs out", () => {
-  let now = Date.UTC(2026, 0, 1);
-  const store = new Store(":memory:", () => now);
-  const from = { provider: "p", model: "m", effort: "none", promptVersion: 1 };
-  const save = (key: string) =>
-    store.saveTranslation("o", { key, source: key, translation: "x".repeat(4_000) }, from);
-  const identity = { owner: "o", library: "l", path: "p.md", targetLang: "zh-CN" };
-  save("orphan");
-  save("used");
-  now += 60 * 86_400_000;
-  store.saveVersion(identity, {
-    lineage: "main",
-    revision: 1,
-    digest: "d",
-    units: [{ key: "used", kind: "prose", source: "used" }],
-  });
-  now += 40 * 86_400_000;
-  store.collect(1 << 30);
-  assert.deepEqual([...store.translations(["orphan", "used"]).keys()], ["used"]);
-  for (let i = 0; i < 200; i++) save(`k${i}`);
-  const cap = store.sizeBytes() * 0.7;
-  assert.equal(store.collect(cap, new Set(["l\0p.md"])), true);
-  assert.equal(store.translations(["used"]).size, 1);
 });
 
 test("the HTTP API returns the plan, streams a snapshot and live results, and checks its caller", async () => {
@@ -402,7 +367,7 @@ test("erasing a library leaves no text of it on disk and spares every other docu
   const service = new TranslationService(store);
   const p = profile(fake.provider);
   const read = async (owner: string, over: Partial<Submission>, ...texts: string[]) => {
-    const { id, units } = service.submit(owner, p, document(paragraphs(...texts), over));
+    const { id, units } = await service.submit(owner, p, document(paragraphs(...texts), over));
     service.focus(owner, id, "r", look(units.map((unit) => unit.index)));
     await settle();
     return id;
@@ -416,14 +381,14 @@ test("erasing a library leaves no text of it on disk and spares every other docu
     await read("p", { library: "gone" }, "Words of another owner.");
     for (const words of ["Secret old", "Secret middle", "Secret new", "Secret long"])
       assert.equal(onDisk(words), true, words);
-    const { requests } = service.usage(p).days[0]!;
+    const { requests } = (await service.usage(p)).days[0]!;
 
-    assert.equal(service.erase("o", "gone"), true);
+    assert.equal(await service.erase("o", "gone"), true);
     assert.equal(onDisk("Secret"), false);
     assert.equal(statSync(`${path}-wal`).size, 0);
-    assert.equal(service.erase("o", "gone"), true, "repeating it is fine");
-    assert.equal(service.erase("o", "never seen"), true);
-    assert.equal(service.usage(p).days[0]!.requests, requests, "the cost still counts");
+    assert.equal(await service.erase("o", "gone"), true, "repeating it is fine");
+    assert.equal(await service.erase("o", "never seen"), true);
+    assert.equal((await service.usage(p)).days[0]!.requests, requests, "the cost still counts");
     assert.equal(service.focus("o", kept, "r", look([0], [], 2)), true);
 
     const paid = fake.requests.length;
@@ -432,7 +397,7 @@ test("erasing a library leaves no text of it on disk and spares every other docu
     assert.equal(fake.requests.length, paid, "other documents keep their translations");
   } finally {
     await service.close();
-    store.close();
+    await store.close();
     rmSync(directory, { recursive: true });
   }
 });
@@ -442,8 +407,8 @@ test("a reply that arrives after an erase is kept only for the owner's other doc
   const store = new Store(":memory:");
   const service = new TranslationService(store);
   const p = profile(fake.provider, { concurrency: 2 });
-  const gone = service.submit("o", p, document("Secret.\n\nShared.", { library: "gone" }));
-  const kept = service.submit("o", p, document("Shared.", { library: "kept" }));
+  const gone = await service.submit("o", p, document("Secret.\n\nShared.", { library: "gone" }));
+  const kept = await service.submit("o", p, document("Shared.", { library: "kept" }));
   let ended = 0;
   const events: ServiceEvent[] = [];
   service.subscribe(
@@ -458,7 +423,7 @@ test("a reply that arrives after an erase is kept only for the owner's other doc
   assert.equal(fake.requests.length, 1);
   const seen = events.length;
 
-  assert.equal(service.erase("o", "gone"), true);
+  assert.equal(await service.erase("o", "gone"), true);
   assert.equal(ended, 1);
   assert.equal(
     service.subscribe("o", gone.id, () => {}),
@@ -470,7 +435,7 @@ test("a reply that arrives after an erase is kept only for the owner's other doc
   assert.equal(events.length, seen, "nothing more is announced");
   assert.equal(fake.requests.length, 1, "nothing more is asked for");
   const keys = [...gone.plan, ...kept.plan].map((unit) => unit.key);
-  assert.deepEqual([...store.translations(keys).values()], ["译：Shared."]);
+  assert.deepEqual([...(await store.translations(keys)).values()], ["译：Shared."]);
   await service.close();
 });
 
@@ -479,13 +444,13 @@ test("an erase forgets rejected answers, and a failing reply starts no new reque
   const service = new TranslationService(new Store(":memory:"));
   const p = profile(fake.provider);
   const read = async () => {
-    const { id } = service.submit("o", p, document("Secret words here."));
+    const { id } = await service.submit("o", p, document("Secret words here."));
     service.focus("o", id, "r", look([0]));
     await settle();
   };
   await read();
   assert.equal(fake.requests.length, 2);
-  service.erase("o", "repo");
+  await service.erase("o", "repo");
   await read();
   assert.equal(fake.requests.length, 4, "the old answer is not shown again");
   await service.close();
@@ -493,10 +458,10 @@ test("an erase forgets rejected answers, and a failing reply starts no new reque
   const held = fakeProvider({ hold: true });
   held.failures.push(new ProviderError("interrupted", "lost", true));
   const other = new TranslationService(new Store(":memory:"));
-  const { id } = other.submit("o", profile(held.provider), document("Secret words here."));
+  const { id } = await other.submit("o", profile(held.provider), document("Secret words here."));
   other.focus("o", id, "r", look([0]));
   await settle();
-  other.erase("o", "repo");
+  await other.erase("o", "repo");
   held.release();
   await settle();
   assert.equal(held.requests.length, 1);
@@ -561,7 +526,300 @@ test("the erase route ends streams and answers 503 while another reader holds th
     server.closeAllConnections();
     server.close();
     await service.close();
-    store.close();
+    await store.close();
     rmSync(directory, { recursive: true });
   }
+});
+
+function gate() {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  return {
+    entered: entered.promise,
+    release: release.resolve,
+    wait: () => {
+      entered.resolve();
+      return release.promise;
+    },
+  };
+}
+
+test("overlapping submits and dispatches share one plan and one reservation per key", async () => {
+  const store = new MemoryStore();
+  const version = gate(),
+    reservation = gate();
+  const save = store.saveVersion.bind(store),
+    reserve = store.startAttempt.bind(store);
+  let versions = 0,
+    calls = 0;
+  store.saveVersion = async (...args) => {
+    versions++;
+    await version.wait();
+    return save(...args);
+  };
+  store.startAttempt = async (...args) => {
+    calls++;
+    await reservation.wait();
+    return reserve(...args);
+  };
+  const fake = fakeProvider({ hold: true });
+  const p = profile(fake.provider, { concurrency: 2 });
+  const service = new TranslationService(store);
+  const open = () => service.submit("o", p, document(P[0]!));
+  const first = open();
+  await version.entered;
+  const second = open();
+  version.release();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.id, b.id);
+  assert.equal(versions, 1);
+  const c = await service.submit("o", p, document(P[0]!, { path: "b" }));
+  service.focus("o", a.id, "r", look([0]));
+  await reservation.entered;
+  service.focus("o", b.id, "s", look([0]));
+  service.focus("o", c.id, "r", look([0]));
+  reservation.release();
+  await settle();
+  assert.equal(calls, 1);
+  assert.equal(fake.requests.length, 1);
+  fake.release();
+  await service.close();
+  for (const id of [a.id, c.id])
+    assert.equal(service.subscribe("o", id, () => {})!.snapshot.units[0]!.status, "verified");
+});
+
+test("pending lookup respects retranslation, subscriptions, new focus and leave", async () => {
+  const store = new MemoryStore(),
+    lookup = gate();
+  const fake = fakeProvider(),
+    service = new TranslationService(store);
+  const { id, plan } = await service.submit(
+    "o",
+    profile(fake.provider),
+    document(paragraphs(...P), { mode: "lazy" }),
+  );
+  store.translations = async () => {
+    await lookup.wait();
+    return new Map([[plan[0]!.key, "old"]]);
+  };
+  service.focus("o", id, "r", look([0]));
+  await lookup.entered;
+  const events: ServiceEvent[] = [];
+  const sub = service.subscribe("o", id, (e) => events.push(e))!;
+  assert.equal(sub.snapshot.units[0]!.status, "waiting");
+  service.retranslate("o", id, [0]);
+  service.focus("o", id, "r", look([1], [], 2));
+  service.leave("o", id, "r");
+  lookup.release();
+  await settle();
+  assert.deepEqual(sentTo(fake.requests), [[P[0]]]);
+  assert.ok(events.every((e, i) => e.revision === sub.snapshot.revision + i + 1));
+  assert.ok(events.every((e) => e.type !== "unit" || e.unit.generation === 1));
+  assert.equal(events.at(-1)?.type, "idle");
+  await service.close();
+});
+
+test("erase follows a pending version or translation save and removes all traces", async () => {
+  for (const stage of ["version", "text"]) {
+    const store = new MemoryStore(),
+      delay = gate();
+    const version = store.saveVersion.bind(store),
+      save = store.saveTranslation.bind(store);
+    if (stage === "version")
+      store.saveVersion = async (...args) => {
+        await delay.wait();
+        return version(...args);
+      };
+    else
+      store.saveTranslation = async (...args) => {
+        await delay.wait();
+        return save(...args);
+      };
+    const fake = fakeProvider(),
+      service = new TranslationService(store);
+    const input = document(P[0]!, { mode: "prefetch" });
+    const pending = service.submit("o", profile(fake.provider), input);
+    await delay.entered;
+    const erased = service.erase("o", input.library);
+    delay.release();
+    const { plan } = await pending;
+    assert.equal(await erased, true);
+    await service.close();
+    assert.equal(service.load().documents, 0);
+    assert.equal((await store.translations([plan[0]!.key])).size, 0);
+    assert.equal(
+      await store.baseFor(
+        { owner: "o", library: input.library, path: input.path, targetLang: "zh-CN" },
+        { lineage: input.lineage, revision: 2, digest: "new", units: plan },
+      ),
+      undefined,
+    );
+  }
+});
+
+test("close drains saves before verification and cancels unstarted reservations", async () => {
+  for (const stage of ["reserve", "save"]) {
+    const store = new MemoryStore(),
+      delay = gate();
+    const reserve = store.startAttempt.bind(store),
+      save = store.saveTranslation.bind(store);
+    let saved = false;
+    if (stage === "reserve")
+      store.startAttempt = async (...args) => {
+        const id = await reserve(...args);
+        await delay.wait();
+        return id;
+      };
+    else
+      store.saveTranslation = async (...args) => {
+        await delay.wait();
+        await save(...args);
+        saved = true;
+      };
+    const fake = fakeProvider(),
+      service = new TranslationService(store),
+      p = profile(fake.provider);
+    const { id } = await service.submit("o", p, document(paragraphs(...P)));
+    const seen: boolean[] = [];
+    service.subscribe("o", id, (e) => {
+      if (e.type === "unit" && e.unit.status === "verified") seen.push(saved);
+    });
+    service.focus("o", id, "r", look([0]));
+    await delay.entered;
+    let closed = false;
+    const closing = service.close().then(() => {
+      closed = true;
+    });
+    await tick();
+    assert.equal(closed, false);
+    assert.deepEqual(seen, []);
+    await assert.rejects(service.submit("o", p, document(P[1]!)));
+    delay.release();
+    await closing;
+    assert.equal(fake.requests.length, stage === "reserve" ? 0 : 1);
+    if (stage === "reserve") assert.equal((await store.spent(p.account)).dayUsd, 0);
+    else assert.deepEqual(seen, [true, true, true]);
+  }
+});
+
+test("storage failures release claims and unknown attempts retain the full reservation", async () => {
+  for (const stage of [
+    "translations",
+    "startAttempt",
+    "saveTranslation",
+    "settleAttempt",
+    "abandonAttempt",
+  ] as const) {
+    const store = new MemoryStore(),
+      delay = gate();
+    const fake = fakeProvider(),
+      service = new TranslationService(store),
+      p = profile(fake.provider);
+    const { id } = await service.submit("o", p, document(P[0]!));
+    if (stage === "abandonAttempt")
+      fake.failures.push(new ProviderError("interrupted", "lost", true));
+    store[stage] = async () => {
+      await delay.wait();
+      throw new Error("offline");
+    };
+    service.focus("o", id, "r", look([0]));
+    await delay.entered;
+    const reserved = (await store.spent(p.account)).dayUsd;
+    delay.release();
+    await service.close();
+    assert.notEqual(service.subscribe("o", id, () => {})!.snapshot.units[0]!.status, "translating");
+    if (fake.requests.length) assert.ok(reserved > 0);
+    assert.equal((await store.spent(p.account)).dayUsd, reserved);
+  }
+});
+
+test("a superseded reservation is released and simultaneous focus respects both limits", async () => {
+  for (const budget of [false, true]) {
+    const fake = fakeProvider({ hold: true }),
+      store = new MemoryStore(),
+      delay = gate();
+    const p = profile(fake.provider, { concurrency: budget ? 2 : 1 });
+    const service = new TranslationService(store);
+    const reserve = store.startAttempt.bind(store);
+    store.startAttempt = async (a, limits) => {
+      if (budget) limits.dailyUsd = a.reservedUsd;
+      const attempt = await reserve(a, limits);
+      await delay.wait();
+      return attempt;
+    };
+    const a = await service.submit("o", p, document(P[0]!));
+    const b = await service.submit("o", p, document(P[1]!));
+    service.focus("o", a.id, "r", look([0]));
+    await delay.entered;
+    service.retranslate("o", a.id, [0]);
+    service.focus("o", b.id, "r", look([0]));
+    delay.release();
+    await settle();
+    assert.equal(fake.requests.length, 1);
+    const usage = await service.usage(p);
+    assert.deepEqual(
+      usage.recent.map((r) => r.state),
+      ["running", "refused"],
+    );
+    assert.equal(usage.stopped, budget ? "budget" : null);
+    assert.ok(usage.spent.dayUsd <= p.limits.dailyUsd);
+    fake.release();
+    await service.close();
+    const state = service.subscribe("o", a.id, () => {})!.snapshot.units[0]!;
+    assert.equal(state.generation, 1);
+    assert.equal(state.status, "verified");
+  }
+});
+
+test("a failed reservation cannot fail a newer generation", async () => {
+  const fake = fakeProvider(),
+    store = new MemoryStore(),
+    delay = gate();
+  const service = new TranslationService(store);
+  const reserve = store.startAttempt.bind(store);
+  store.startAttempt = async () => {
+    await delay.wait();
+    throw new Error("offline");
+  };
+  const { id } = await service.submit("o", profile(fake.provider), document(P[0]!));
+  service.focus("o", id, "r", look([0]));
+  await delay.entered;
+  service.retranslate("o", id, [0]);
+  store.startAttempt = reserve;
+  delay.release();
+  await settle();
+  await service.close();
+  assert.equal(fake.requests.length, 1);
+  const state = service.subscribe("o", id, () => {})!.snapshot.units[0]!;
+  assert.equal(state.generation, 1);
+  assert.equal(state.status, "verified");
+});
+
+test("close drains a pending submit even when a concurrent read fails", async () => {
+  const store = new MemoryStore(),
+    delay = gate(),
+    fake = fakeProvider();
+  const service = new TranslationService(store),
+    p = profile(fake.provider);
+  const save = store.saveVersion.bind(store);
+  store.saveVersion = async (...args) => {
+    await delay.wait();
+    await save(...args);
+  };
+  store.spent = async () => {
+    throw new Error("offline");
+  };
+  const pending = service.submit("o", p, document(P[0]!, { mode: "prefetch" }));
+  await delay.entered;
+  const failed = assert.rejects(service.usage(p));
+  let closed = false;
+  const closing = service.close().then(() => {
+    closed = true;
+  });
+  await failed;
+  assert.equal(closed, false);
+  delay.release();
+  await closing;
+  await pending;
+  assert.equal(fake.requests.length, 0);
 });

@@ -199,7 +199,7 @@ test("a removed token ends its open streams and requests", async () => {
     server.closeAllConnections();
     server.close();
     await service.close();
-    store.close();
+    await store.close();
     remove();
   }
 });

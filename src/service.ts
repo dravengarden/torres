@@ -14,7 +14,7 @@ import {
   type Usage,
 } from "./provider.ts";
 import { estimateTokens, segment, SEGMENTER_VERSION, type Unit } from "./segment.ts";
-import type { DocumentIdentity, Limits, Store } from "./store.ts";
+import type { DocumentIdentity, Limits, Storage } from "./storage.ts";
 import type { Observation } from "./telemetry.ts";
 import { type BatchUnit, outputCap, translateBatch } from "./translate.ts";
 
@@ -100,7 +100,7 @@ export const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
 const fresh = (work: Work) => !work.state.generation && !work.tries;
 
 export class TranslationService {
-  private readonly store: Store;
+  private readonly store: Storage;
   private readonly now: () => number;
   private readonly plans = new Map<string, Plan>();
   private readonly accounts = new Map<string, Account>();
@@ -109,14 +109,18 @@ export class TranslationService {
   /** Units that failed every try. An edit elsewhere in the document must not
    * pay for them again right away. */
   private readonly rejected = new Map<string, { owner: string; until: number; state: Rejection }>();
-  private readonly running = new Set<Promise<void>>();
+  private readonly running = new Set<Promise<unknown>>();
+  private readonly claimed = new Map<Work, number>();
+  private readonly preparing = new Set<Account>();
+  private writes = Promise.resolve();
+
   private wake: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
 
   private readonly observe: (seen: Observation) => void;
 
   constructor(
-    store: Store,
+    store: Storage,
     now: () => number = Date.now,
     observe: (seen: Observation) => void = () => {},
   ) {
@@ -125,9 +129,35 @@ export class TranslationService {
     this.observe = observe;
   }
 
+  private track<T>(task: Promise<T>): Promise<T> {
+    this.running.add(task);
+    const done = () => this.running.delete(task);
+    void task.then(done, done);
+    return task;
+  }
+
+  // Order plan publication, saves and deletion. Never hold this queue across a provider call.
+  private ordered<T>(action: () => Promise<T>): Promise<T> {
+    const task = this.writes.then(action);
+    this.writes = task.then(
+      () => {},
+      () => {},
+    );
+    return this.track(task);
+  }
+
   /** The same submission always joins the same plan, so repeating it after a
    * lost response neither restarts nor pays for anything twice. */
-  submit(owner: string, profile: Profile, input: Submission): Snapshot & { plan: PlanUnit[] } {
+  submit(owner: string, profile: Profile, input: Submission) {
+    if (this.closed) return Promise.reject(new Error("Service closed"));
+    return this.ordered(() => this.open(owner, profile, input));
+  }
+
+  private async open(
+    owner: string,
+    profile: Profile,
+    input: Submission,
+  ): Promise<Snapshot & { plan: PlanUnit[] }> {
     const digest = createHash("sha256").update(input.source).digest("hex");
     const id = createHash("sha256")
       .update(
@@ -175,9 +205,9 @@ export class TranslationService {
       targetLang: profile.targetLang,
     };
     const version = { lineage: input.lineage, revision: input.revision, digest, units };
-    const base = this.store.baseFor(document, version);
+    const base = await this.store.baseFor(document, version);
     const edits = base ? alignEdits(base.units, units) : new Map<number, number>();
-    const stored = this.store.translations([
+    const stored = await this.store.translations([
       ...units.map((unit) => unit.key),
       ...[...edits.values()].map((at) => base!.units[at]!.key),
     ]);
@@ -208,7 +238,7 @@ export class TranslationService {
         },
       };
     });
-    this.store.saveVersion(document, version);
+    await this.store.saveVersion(document, version);
     const plan: Plan = {
       id,
       owner,
@@ -289,7 +319,12 @@ export class TranslationService {
    * still paid for, but only kept for the owner's other documents. Returns false
    * while a copy may be left on disk; calling again finishes the work.
    * A listener must not call it. */
-  erase(owner: string, library: string): boolean {
+  erase(owner: string, library: string) {
+    if (this.closed) return Promise.reject(new Error("Service closed"));
+    return this.ordered(() => this.remove(owner, library));
+  }
+
+  private remove(owner: string, library: string) {
     for (const plan of this.plans.values()) {
       if (plan.owner !== owner || plan.document.library !== library) continue;
       this.plans.delete(plan.id);
@@ -327,7 +362,7 @@ export class TranslationService {
   async close() {
     this.closed = true;
     if (this.wake) clearTimeout(this.wake);
-    await Promise.all(this.running);
+    while (this.running.size) await Promise.allSettled(this.running);
   }
 
   /** Documents in memory and readers with an open stream. */
@@ -339,7 +374,12 @@ export class TranslationService {
     };
   }
 
-  usage(profile: Profile): ServiceUsage {
+  usage(profile: Profile) {
+    if (this.closed) return Promise.reject(new Error("Service closed"));
+    return this.track(this.readUsage(profile));
+  }
+
+  private async readUsage(profile: Profile): Promise<ServiceUsage> {
     const { account, model, effort, targetLang, limits } = profile;
     return {
       now: this.now(),
@@ -348,10 +388,10 @@ export class TranslationService {
       targetLang,
       stopped: this.accounts.get(account)?.degraded ?? null,
       limits,
-      spent: this.store.spent(account),
+      spent: await this.store.spent(account),
       ...this.load(),
-      databaseBytes: this.store.sizeBytes(),
-      ...this.store.usage(account, USAGE_DAYS, USAGE_REQUESTS),
+      databaseBytes: await this.store.sizeBytes(),
+      ...(await this.store.usage(account, USAGE_DAYS, USAGE_REQUESTS)),
     };
   }
 
@@ -414,7 +454,10 @@ export class TranslationService {
     if (this.plans.size <= MAX_PLANS) return;
     const quiet = [...this.plans.values()]
       .filter((plan) => !plan.listeners.size && !plan.readers.size)
-      .filter((plan) => !plan.work.some((work) => work.state.status === "translating"))
+      .filter(
+        (plan) =>
+          !plan.work.some((work) => this.claimed.has(work) || work.state.status === "translating"),
+      )
       .toSorted((a, b) => a.usedAt - b.usedAt);
     for (const plan of quiet.slice(0, this.plans.size - MAX_PLANS)) this.plans.delete(plan.id);
   }
@@ -471,14 +514,18 @@ export class TranslationService {
   private schedule() {
     if (this.closed) return;
     for (const [name, account] of this.accounts) {
-      while (account.degraded === null && account.blockedUntil <= this.now()) {
+      if (
+        !this.preparing.has(account) &&
+        account.degraded === null &&
+        account.blockedUntil <= this.now()
+      ) {
         const next = this.next(name);
-        if (!next) break;
+        if (!next) continue;
         const { concurrency } = next.plan.profile;
         // A reader who arrives should find a free slot.
         const slots = next.background && concurrency > 1 ? concurrency - 1 : concurrency;
-        if (account.running >= slots) break;
-        if (!this.dispatch(next.plan, next.work, account)) break;
+        if (account.running >= slots) continue;
+        this.dispatch(next.plan, next.work, account);
       }
     }
     for (const plan of this.plans.values()) this.reportIdle(plan);
@@ -509,6 +556,7 @@ export class TranslationService {
   private reportIdle(plan: Plan) {
     const active = plan.work.some(
       (work, index) =>
+        this.claimed.has(work) ||
         work.state.status === "translating" ||
         (work.state.status === "waiting" && this.priority(plan, index) !== undefined),
     );
@@ -521,39 +569,64 @@ export class TranslationService {
   }
 
   /** Starts one request, or joins units that another plan already asked for. */
-  private dispatch(plan: Plan, batch: readonly Work[], account: Account): boolean {
+  private dispatch(plan: Plan, batch: readonly Work[], account: Account) {
+    // Serialize selection through reservation per account. Readers can still
+    // change the next batch while this one is committed to dispatch.
+    this.preparing.add(account);
+    for (const work of batch) this.claimed.set(work, work.state.generation);
+    const task = this.prepare(plan, batch, account)
+      .catch(() => {
+        for (const work of batch)
+          if (
+            this.plans.get(plan.id) === plan &&
+            this.claimed.get(work) === work.state.generation &&
+            work.state.status === "waiting"
+          )
+            this.update(plan, work, { status: "failed", reason: "storage error" });
+      })
+      .finally(() => {
+        for (const work of batch) this.claimed.delete(work);
+        this.preparing.delete(account);
+        this.schedule();
+      });
+    this.track(task);
+  }
+
+  private async prepare(plan: Plan, batch: readonly Work[], account: Account) {
     const { profile } = plan;
     const flightKey = (work: Work) =>
       JSON.stringify([profile.account, profile.model, profile.effort, work.unit.key]);
     const own: Work[] = [];
-    // Another plan may have translated, or given up on, a unit since this one
-    // was submitted. An explicit request (a later generation) is not answered
-    // from the past.
-    const stored = this.store.translations(batch.filter(fresh).map((work) => work.unit.key));
+    // Join before reading the cache. An existing flight can finish during the read.
+    const pending: Work[] = [];
     for (const work of batch) {
-      const translation = fresh(work) ? stored.get(work.unit.key) : undefined;
-      if (translation !== undefined) {
-        this.update(plan, work, { status: "verified", translation });
-        continue;
-      }
-      const rejection = fresh(work) ? this.rejected.get(flightKey(work)) : undefined;
-      if (rejection && rejection.until > this.now()) {
-        this.update(plan, work, rejection.state);
-        continue;
-      }
       const flight = this.flights.get(flightKey(work));
       if (flight) {
         const [first] = flight;
         const draft = first?.work.state.draft;
+        this.claimed.delete(work);
         flight.add({ plan, work });
         this.update(plan, work, {
           status: "translating",
           ...(draft === undefined ? {} : { draft }),
         });
-      } else own.push(work);
+      } else pending.push(work);
     }
-    if (!own.length) return true;
-
+    if (!pending.length) return;
+    const stored = await this.store.translations(pending.filter(fresh).map((w) => w.unit.key));
+    if (this.closed || this.plans.get(plan.id) !== plan) return;
+    for (const work of pending) {
+      const translation = fresh(work) ? stored.get(work.unit.key) : undefined;
+      const rejection = fresh(work) ? this.rejected.get(flightKey(work)) : undefined;
+      if (translation !== undefined) this.update(plan, work, { status: "verified", translation });
+      else if (rejection && rejection.until > this.now()) this.update(plan, work, rejection.state);
+      else {
+        own.push(work);
+        continue;
+      }
+      this.claimed.delete(work);
+    }
+    if (!own.length) return;
     const units = own.map((work, i): BatchUnit => {
       const { kind, source, path, column, rowLabel } = work.unit;
       return {
@@ -579,7 +652,8 @@ export class TranslationService {
       (prompt * Math.max(price.input, price.cacheWrite) +
         outputCap(units, profile.effort) * price.output) /
       1e6;
-    const attempt = this.store.startAttempt(
+    for (const work of own) this.claimed.set(work, work.state.generation);
+    const attempt = await this.store.startAttempt(
       {
         owner: plan.owner,
         account: profile.account,
@@ -589,10 +663,18 @@ export class TranslationService {
       },
       profile.limits,
     );
+    if (
+      this.closed ||
+      this.plans.get(plan.id) !== plan ||
+      own.some((work) => this.claimed.get(work) !== work.state.generation)
+    ) {
+      if (attempt !== null) await this.store.abandonAttempt(attempt, false);
+      return;
+    }
     if (attempt === null) {
       account.blockedUntil = this.now() - (this.now() % DAY) + DAY;
       this.setDegraded(profile.account, "budget");
-      return false;
+      return;
     }
     plan.dispatched = true;
     account.running++;
@@ -626,7 +708,16 @@ export class TranslationService {
       };
 
     const run = async () => {
+      // A failed abandonment leaves a running reservation, still charged in full.
+      const abandon = async (started: boolean) => {
+        try {
+          await this.store.abandonAttempt(attempt, started);
+        } catch {
+          // Recovery on reopen will mark the attempt unknown.
+        }
+      };
       let settled = false;
+      let saving = false;
       const started = this.now();
       let firstTextMs: number | null = null;
       let used: Usage | null = null;
@@ -640,7 +731,9 @@ export class TranslationService {
             if (event.usage) {
               used = event.usage;
               usd = costUsd(used, price);
-              this.store.settleAttempt(attempt, used, usd);
+              saving = true;
+              await this.store.settleAttempt(attempt, used, usd);
+              saving = false;
               settled = true;
             }
             continue;
@@ -665,16 +758,21 @@ export class TranslationService {
             const { key, source } = own[i]!.unit;
             // Stored before it is announced, so a reader never sees text that a
             // restart would lose.
-            this.store.saveTranslation(
-              plan.owner,
-              { key, source, translation: event.translation },
-              {
-                provider: profile.provider.id,
-                model: profile.model,
-                effort: profile.effort,
-                promptVersion: PROMPT_VERSION,
-              },
-            );
+            saving = true;
+            await this.ordered(async () => {
+              if (!flights[i]!.members.size) return;
+              await this.store.saveTranslation(
+                plan.owner,
+                { key, source, translation: event.translation },
+                {
+                  provider: profile.provider.id,
+                  model: profile.model,
+                  effort: profile.effort,
+                  promptVersion: PROMPT_VERSION,
+                },
+              );
+            });
+            saving = false;
             land(i, (target, work) =>
               this.update(target, work, {
                 status: "verified",
@@ -694,10 +792,18 @@ export class TranslationService {
             : new ProviderError("interrupted", "internal error", true);
         outcome = failure.code;
         if (!settled) {
-          this.store.abandonAttempt(attempt, failure.started);
-          if (!failure.started) usd = 0;
+          await abandon(failure.started);
+          usd = failure.started ? reservedUsd : 0;
         }
         settled = true;
+        if (saving) {
+          own.forEach((_, i) =>
+            land(i, (target, work) =>
+              this.update(target, work, { status: "failed", reason: "internal error" }),
+            ),
+          );
+          return;
+        }
         this.onFailure(profile.account, account, failure);
         const blameless = ["authentication", "quota", "rate_limited"].includes(failure.code);
         own.forEach((_, i) =>
@@ -708,7 +814,7 @@ export class TranslationService {
           ),
         );
       } finally {
-        if (!settled) this.store.abandonAttempt(attempt, true);
+        if (!settled) await abandon(true);
         account.running--;
         this.observe({
           type: "request",
@@ -726,12 +832,7 @@ export class TranslationService {
         });
       }
     };
-    const task = run().finally(() => {
-      this.running.delete(task);
-      this.schedule();
-    });
-    this.running.add(task);
-    return true;
+    this.track(run().finally(() => this.schedule()));
   }
 
   private onFailure(name: string, account: Account, failure: ProviderError) {

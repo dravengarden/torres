@@ -44,25 +44,31 @@ export async function startServer(
       return owner === null ? null : { owner, profile };
     },
   });
-  const metrics = () =>
+  const metrics = async () =>
     telemetry.metrics({
-      ...store.spent(profile.account),
+      ...(await store.spent(profile.account)),
       dailyLimitUsd: config.limits.dailyUsd,
       monthlyLimitUsd: config.limits.monthlyUsd,
-      databaseBytes: store.sizeBytes(),
+      databaseBytes: await store.sizeBytes(),
       ...service.load(),
     });
   const server = createServer((request, response) => {
     if (request.method === "GET" && request.url === "/healthz") response.writeHead(204).end();
     else if (request.method === "GET" && request.url === "/metrics")
-      response
-        .writeHead(200, { "content-type": "text/plain; version=0.0.4; charset=utf-8" })
-        .end(metrics());
+      void metrics().then(
+        (body) =>
+          response
+            .writeHead(200, {
+              "content-type": "text/plain; version=0.0.4; charset=utf-8",
+            })
+            .end(body),
+        () => response.writeHead(500).end(),
+      );
     else handle(request, response);
   });
-  const collect = () => {
+  const collect = async () => {
     try {
-      const fits = store.collect(config.maxDatabaseMb * 1024 * 1024, service.busyDocuments());
+      const fits = await store.collect(config.maxDatabaseMb * 1024 * 1024, service.busyDocuments());
       if (!fits) log("The database is above maxDatabaseMb with documents that are in use");
     } catch (error) {
       log(`Eviction failed: ${error instanceof Error ? error.message : "unknown"}`);
@@ -75,10 +81,10 @@ export async function startServer(
     server.closeAllConnections();
     await service.close();
     await telemetry.close();
-    store.close();
+    await store.close();
   };
   try {
-    collect();
+    await collect();
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(config.port, config.host, resolve);
